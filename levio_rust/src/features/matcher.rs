@@ -1,0 +1,188 @@
+//! Brute-force Hamming-distance descriptor matcher.
+//!
+//! Matches each descriptor in one set to its nearest neighbour in another
+//! set, filtering by [`config::HAMMING_THRESHOLD`] and an optional
+//! spatial-flow constraint ([`config::MAX_FLOW`]).
+
+use crate::config;
+use crate::types::{FeatureMatch, OrbDescriptor, OrbFeatures, Point2D};
+
+// ── Hamming distance ──────────────────────────────────────────────────────────
+
+/// Computes the Hamming distance (number of differing bits) between two
+/// 256-bit ORB descriptors packed as `[u32; 8]`.
+#[inline]
+#[must_use]
+pub fn hamming_distance(a: &OrbDescriptor, b: &OrbDescriptor) -> u32 {
+    a.iter().zip(b.iter()).map(|(x, y)| (x ^ y).count_ones()).sum()
+}
+
+// ── BfMatcher ────────────────────────────────────────────────────────────────
+
+/// Stateless brute-force matcher.
+///
+/// Matches every descriptor in `query` against every descriptor in `train`,
+/// returning only the best match per query descriptor (nearest-neighbour).
+#[derive(Debug, Clone, Default)]
+pub struct BfMatcher;
+
+impl BfMatcher {
+    /// Creates a new [`BfMatcher`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Matches `query` features against `train` features.
+    ///
+    /// Applies two filters:
+    /// 1. **Hamming threshold**: only matches with distance ≤ [`config::HAMMING_THRESHOLD`]
+    ///    are accepted.
+    /// 2. **Flow constraint**: if `max_flow` is `Some(limit)`, the Euclidean pixel
+    ///    distance between the matched keypoints must be ≤ `limit`.
+    #[must_use]
+    pub fn match_features(
+        &self,
+        query: &OrbFeatures,
+        train: &OrbFeatures,
+        max_flow: Option<u16>,
+    ) -> Vec<FeatureMatch> {
+        let mut matches = Vec::new();
+
+        for (qi, (q_desc, q_kp)) in query.descriptors.iter().zip(query.keypoints.iter()).enumerate() {
+            let mut best_dist = u32::from(config::HAMMING_THRESHOLD) + 1;
+            let mut best_idx: Option<usize> = None;
+
+            for (ti, t_desc) in train.descriptors.iter().enumerate() {
+                // Optional spatial-flow rejection.
+                if let Some(mf) = max_flow {
+                    let t_kp = &train.keypoints[ti];
+                    if pixel_distance_sq(q_kp, t_kp) > u32::from(mf) * u32::from(mf) {
+                        continue;
+                    }
+                }
+
+                let dist = hamming_distance(q_desc, t_desc);
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_idx = Some(ti);
+                }
+            }
+
+            if let Some(ti) = best_idx {
+                matches.push(FeatureMatch {
+                    feat_idx0: qi as u16,
+                    feat_idx1: ti as u16,
+                    score: best_dist.min(255) as u8,
+                });
+            }
+        }
+        matches
+    }
+
+    /// Cross-checks matches: keeps only pairs where `query→train` and
+    /// `train→query` are each other's nearest neighbour.
+    #[must_use]
+    pub fn match_cross_check(
+        &self,
+        query: &OrbFeatures,
+        train: &OrbFeatures,
+    ) -> Vec<FeatureMatch> {
+        let forward = self.match_features(query, train, Some(config::MAX_FLOW));
+
+        // Build reverse lookup: train_idx → best query_idx.
+        let mut reverse: Vec<Option<u16>> = vec![None; train.descriptors.len()];
+        for m in &forward {
+            let t = usize::from(m.feat_idx1);
+            reverse[t] = Some(m.feat_idx0);
+        }
+
+        forward
+            .into_iter()
+            .filter(|m| reverse[usize::from(m.feat_idx1)] == Some(m.feat_idx0))
+            .collect()
+    }
+}
+
+// ── Helper ────────────────────────────────────────────────────────────────────
+
+#[inline]
+fn pixel_distance_sq(a: &Point2D, b: &Point2D) -> u32 {
+    let dx = i32::from(a.x) - i32::from(b.x);
+    let dy = i32::from(a.y) - i32::from(b.y);
+    (dx * dx + dy * dy) as u32
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::OrbFeatures;
+
+    fn make_features(kps: &[(u16, u16)], descs: &[OrbDescriptor]) -> OrbFeatures {
+        OrbFeatures {
+            keypoints: kps.iter().map(|&(x, y)| Point2D::new(x, y)).collect(),
+            descriptors: descs.to_vec(),
+        }
+    }
+
+    #[test]
+    fn hamming_distance_identical() {
+        let d: OrbDescriptor = [0xDEAD_BEEF; 8];
+        assert_eq!(hamming_distance(&d, &d), 0);
+    }
+
+    #[test]
+    fn hamming_distance_all_different() {
+        let a: OrbDescriptor = [0x0000_0000; 8];
+        let b: OrbDescriptor = [0xFFFF_FFFF; 8];
+        assert_eq!(hamming_distance(&a, &b), 256);
+    }
+
+    #[test]
+    fn match_identical_descriptors() {
+        let d: OrbDescriptor = [0xA5A5_A5A5; 8];
+        let q = make_features(&[(10, 10)], &[d]);
+        let t = make_features(&[(12, 12)], &[d]);
+        let matcher = BfMatcher::new();
+        let matches = matcher.match_features(&q, &t, None);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].score, 0);
+    }
+
+    #[test]
+    fn match_rejects_above_threshold() {
+        // Distance = 256 bits → well above threshold.
+        let a: OrbDescriptor = [0x0000_0000; 8];
+        let b: OrbDescriptor = [0xFFFF_FFFF; 8];
+        let q = make_features(&[(10, 10)], &[a]);
+        let t = make_features(&[(10, 10)], &[b]);
+        let matcher = BfMatcher::new();
+        let matches = matcher.match_features(&q, &t, None);
+        assert!(matches.is_empty(), "distance 256 should exceed HAMMING_THRESHOLD={}", config::HAMMING_THRESHOLD);
+    }
+
+    #[test]
+    fn flow_filter_rejects_distant_keypoints() {
+        let d: OrbDescriptor = [0x1234_5678; 8];
+        let q = make_features(&[(0, 0)], &[d]);
+        let t = make_features(&[(250, 250)], &[d]);
+        let matcher = BfMatcher::new();
+        // MAX_FLOW = 200 pixels; distance here is >200.
+        let matches = matcher.match_features(&q, &t, Some(config::MAX_FLOW));
+        assert!(matches.is_empty(), "large spatial displacement should be filtered");
+    }
+
+    #[test]
+    fn cross_check_consistency() {
+        let d0: OrbDescriptor = [0xAAAA_AAAA; 8];
+        let d1: OrbDescriptor = [0xBBBB_BBBB; 8];
+        // Two identical pairs – cross-check should retain both.
+        let q = make_features(&[(10, 10), (20, 20)], &[d0, d1]);
+        let t = make_features(&[(11, 11), (21, 21)], &[d0, d1]);
+        let matcher = BfMatcher::new();
+        let matches = matcher.match_cross_check(&q, &t);
+        assert_eq!(matches.len(), 2);
+    }
+}

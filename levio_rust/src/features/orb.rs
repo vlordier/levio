@@ -1,0 +1,399 @@
+//! ORB feature detector: FAST corners + Harris scoring + BRIEF descriptors.
+//!
+//! The descriptor bit-pattern is the 256-pair table from the OpenCV ORB
+//! implementation (identical to `orb_bit_pattern.h` in the C port).
+
+use crate::config;
+use crate::error::LevioError;
+use crate::types::{ImageData, OrbDescriptor, OrbFeatures, Point2D};
+
+// ── BRIEF pattern ─────────────────────────────────────────────────────────────
+
+/// OpenCV ORB BRIEF pattern for 31×31 patches.
+/// Each entry `(x1, y1, x2, y2)` is one comparison: bit = (I[y+y1, x+x1] < I[y+y2, x+x2]).
+const BRIEF_PATTERN: [(i8, i8, i8, i8); 256] = [
+    (8,-3,9,5),(4,2,7,-12),(-11,9,-8,2),(7,-12,12,-13),(2,-13,2,12),(1,-7,1,6),
+    (-2,-10,-2,-4),(-13,-13,-11,-8),(-13,-3,-12,-9),(10,4,11,9),(-13,-8,-8,-9),
+    (-11,7,-9,12),(7,7,12,6),(-4,-5,-3,0),(-13,2,-12,-3),(-9,0,-7,5),
+    (12,-6,12,-1),(-3,6,-2,12),(-6,-13,-4,-8),(11,-13,12,-8),(4,7,5,1),
+    (5,-3,10,-3),(3,-7,6,12),(-8,-7,-6,-2),(-2,11,-1,-10),(-13,12,-8,10),
+    (-7,3,-5,-3),(-4,2,-3,7),(-10,-12,-6,11),(5,-12,6,-7),(5,-6,7,-1),
+    (1,0,4,-5),(9,11,11,-13),(4,7,4,12),(2,-1,4,4),(-4,-12,-2,7),
+    (-8,-5,-7,-10),(4,11,9,12),(0,-8,1,-13),(-13,-2,-8,2),(-3,-2,-2,3),
+    (-6,9,-4,-9),(8,12,10,7),(0,9,1,3),(7,-5,11,-10),(-13,-6,-11,0),
+    (10,7,12,1),(-6,-3,-6,12),(10,-9,12,-4),(-13,8,-8,-12),(-13,0,-8,-4),
+    (3,3,7,8),(5,7,10,-7),(-1,7,1,-12),(3,-10,5,6),(2,-4,3,-10),
+    (-13,0,-13,5),(-13,-7,-12,12),(-13,3,-11,8),(-7,12,-4,7),(6,-10,12,8),
+    (-9,-1,-7,-6),(-2,-5,0,12),(-12,5,-7,5),(3,-10,8,-13),(-7,-7,-4,5),
+    (-3,-2,-1,-7),(2,9,5,-11),(-11,-13,-5,-13),(-1,6,0,-1),(5,-3,5,2),
+    (-4,-13,-4,12),(-9,-6,-9,6),(-12,-10,-8,-4),(10,2,12,-3),(7,12,12,12),
+    (-7,-13,-6,5),(-4,9,-3,4),(7,-1,12,2),(-7,6,-5,1),(-13,11,-12,5),
+    (-3,7,-2,-6),(7,-8,12,-7),(-13,-7,-11,-12),(1,-3,12,12),(2,-6,3,0),
+    (-4,3,-2,-13),(-1,-13,1,9),(7,1,8,-6),(1,-1,3,12),(9,1,12,6),
+    (-1,-9,-1,3),(-13,-13,-10,5),(7,7,10,12),(12,-5,12,9),(6,3,7,11),
+    (5,-13,6,10),(2,-12,2,3),(3,8,4,-6),(2,6,12,-13),(9,-12,10,3),
+    (-8,4,-7,9),(-11,12,-4,-6),(1,12,2,-8),(6,-9,7,-4),(2,3,3,-2),
+    (6,3,11,0),(3,-3,8,-8),(7,8,9,3),(-11,-5,-6,-4),(-10,11,-5,10),
+    (-5,-8,-3,12),(-10,5,-9,0),(8,-1,12,-6),(4,-6,6,-11),(-10,12,-8,7),
+    (4,-2,6,7),(-2,0,-2,12),(-5,-8,-5,2),(7,-6,10,12),(-9,-13,-8,-8),
+    (-5,-13,-5,-2),(8,-8,9,-13),(-9,-11,-9,0),(1,-8,1,-2),(7,-4,9,1),
+    (-2,1,-1,-4),(11,-6,12,-11),(-12,-9,-6,4),(3,7,7,12),(5,5,10,8),
+    (0,-4,2,8),(-9,12,-5,-13),(0,7,2,12),(-1,2,1,7),(5,11,7,-9),
+    (3,5,6,-8),(-13,-4,-8,9),(-5,9,-3,-3),(-4,-7,-3,-12),(6,5,8,0),
+    (-7,6,-6,12),(-13,6,-5,-2),(1,-10,3,10),(4,1,8,-4),(-2,-2,2,-13),
+    (2,-12,12,12),(-2,-13,0,-6),(4,1,9,3),(-6,-10,-3,-5),(-3,-13,-1,1),
+    (7,5,12,-11),(4,-2,5,-7),(-13,9,-9,-5),(7,1,8,6),(7,-8,7,6),
+    (-7,-4,-7,1),(-8,11,-7,-8),(-13,6,-12,-8),(2,4,3,9),(10,-5,12,3),
+    (-6,-5,-6,7),(8,-3,9,-8),(2,-12,2,8),(-11,-2,-10,3),(-12,-13,-7,-9),
+    (-11,0,-10,-5),(5,-3,11,8),(-2,-13,-1,12),(-1,-8,0,9),(-13,-11,-12,-5),
+    (-10,-2,-10,11),(-3,9,-2,-13),(2,-3,3,2),(-9,-13,-4,0),(-4,6,-3,-10),
+    (-4,12,-2,-7),(-6,-11,-4,9),(6,-3,6,11),(-13,11,-5,5),(11,11,12,6),
+    (7,-5,12,-2),(-1,12,0,7),(-4,-8,-3,-2),(-7,1,-6,7),(-13,-12,-8,-13),
+    (-7,-2,-6,-8),(-8,5,-6,-9),(-5,-1,-4,5),(-13,7,-8,10),(1,5,5,-13),
+    (1,0,10,-13),(9,12,10,-1),(5,-8,10,-9),(-1,11,1,-13),(-9,-3,-6,2),
+    (-1,-10,1,12),(-13,1,-8,-10),(8,-11,10,-6),(2,-13,3,-6),(7,-13,12,-9),
+    (-10,-10,-5,-7),(-10,-8,-8,-13),(4,-6,8,5),(3,12,8,-13),(-4,2,-3,-3),
+    (5,-13,10,-12),(4,-13,5,-1),(-9,9,-4,3),(0,3,3,-9),(-12,1,-6,1),
+    (3,2,4,-8),(-10,-10,-10,9),(8,-13,12,12),(-8,-12,-6,-5),(2,2,3,7),
+    (10,6,11,-8),(6,8,8,-12),(-7,10,-6,5),(-3,-9,-3,9),(-1,-13,-1,5),
+    (-3,-7,-3,4),(-8,-2,-8,3),(4,2,12,12),(2,-5,3,11),(6,-9,11,-13),
+    (3,-1,7,12),(11,-1,12,4),(-3,0,-3,6),(4,-11,4,12),(2,-4,2,1),
+    (-10,-6,-8,1),(-13,7,-11,1),(-13,12,-11,-13),(6,0,11,-13),(0,-1,1,4),
+    (-13,3,-9,-2),(-9,8,-6,-3),(-13,-6,-8,-2),(5,-9,8,10),(2,7,3,-9),
+    (-1,-6,-1,-1),(9,5,11,-2),(11,-3,12,-8),(3,0,3,5),(-1,4,0,10),
+    (3,-6,4,5),(-13,0,-10,5),(5,8,12,11),(8,9,9,-6),(7,-4,8,-12),
+    (-10,4,-10,9),(7,3,12,4),(9,-7,10,-2),(7,0,12,-2),(-1,-6,0,-11),
+];
+
+// ── FAST circle offsets ───────────────────────────────────────────────────────
+
+/// Relative (dx, dy) positions for the 16-pixel Bresenham circle (radius 3)
+/// used in FAST corner detection.
+const FAST_CIRCLE: [(i16, i16); 16] = [
+    (0, -3), (1, -3), (2, -2), (3, -1),
+    (3,  0), (3,  1), (2,  2), (1,  3),
+    (0,  3),(-1,  3),(-2,  2),(-3,  1),
+    (-3, 0),(-3, -1),(-2, -2),(-1, -3),
+];
+
+// ── 3×3 Gaussian kernel (σ≈0.85, sum=16) ────────────────────────────────────
+
+const GAUSS3: [u16; 9] = [1, 2, 1, 2, 4, 2, 1, 2, 1];
+
+// ── OrbDetector ──────────────────────────────────────────────────────────────
+
+/// Stateless ORB detector.
+///
+/// Call [`OrbDetector::detect`] per frame to obtain keypoints and descriptors.
+#[derive(Debug, Clone, Default)]
+pub struct OrbDetector {
+    // Pre-computed linear offsets for the FAST circle at the configured image width.
+    fast_linear_offsets: [i32; 16],
+    image_width: u16,
+}
+
+impl OrbDetector {
+    /// Creates a new [`OrbDetector`] configured for `image_width`.
+    #[must_use]
+    pub fn new(image_width: u16) -> Self {
+        let w = i32::from(image_width);
+        let mut offsets = [0_i32; 16];
+        for (i, &(dx, dy)) in FAST_CIRCLE.iter().enumerate() {
+            offsets[i] = i32::from(dy) * w + i32::from(dx);
+        }
+        Self { fast_linear_offsets: offsets, image_width }
+    }
+
+    /// Runs the full ORB pipeline on `img` and returns detected [`OrbFeatures`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LevioError`] if the image dimensions are inconsistent.
+    pub fn detect(&self, img: &ImageData) -> Result<OrbFeatures, LevioError> {
+        if img.width != self.image_width {
+            return Err(LevioError::DimensionMismatch {
+                expected: format!("width={}", self.image_width),
+                got: format!("width={}", img.width),
+            });
+        }
+
+        // Step 1: FAST keypoints.
+        let candidates = self.fast_detect(img);
+
+        // Step 2: Gaussian blur for BRIEF descriptor stability.
+        let blurred = gaussian_blur(img);
+
+        // Step 3: Harris scoring and spatial patch selection.
+        let keypoints = self.harris_select(img, candidates);
+
+        // Step 4: BRIEF descriptors.
+        let mut features = OrbFeatures {
+            keypoints: keypoints.clone(),
+            descriptors: Vec::with_capacity(keypoints.len()),
+        };
+        for kp in &features.keypoints.clone() {
+            let desc = brief_descriptor(&blurred, kp);
+            features.descriptors.push(desc);
+        }
+
+        Ok(features)
+    }
+
+    // ── FAST detection ────────────────────────────────────────────────────────
+
+    fn fast_detect(&self, img: &ImageData) -> Vec<Point2D> {
+        let w = usize::from(img.width);
+        let h = usize::from(img.height);
+        let border = 18_usize; // ORB_PATCH_RADIUS + 3
+        let threshold = u16::from(config::FAST_THRESHOLD);
+        let mut candidates = Vec::new();
+
+        for y in border..(h - border) {
+            for x in border..(w - border) {
+                let center = img.pixels[y * w + x];
+                let lo = center.saturating_sub(threshold as u8);
+                let hi = center.saturating_add(threshold as u8);
+
+                // Quick rejection: test positions 0, 4, 8, 12.
+                let fast_count = [0usize, 4, 8, 12].iter().filter(|&&i| {
+                    let offset = self.fast_linear_offsets[i];
+                    let idx = (y as i32 * w as i32 + x as i32 + offset) as usize;
+                    let p = img.pixels[idx];
+                    p > hi || p < lo
+                }).count();
+
+                if fast_count < 3 {
+                    continue;
+                }
+
+                // Full 16-pixel FAST-9 test.
+                if self.is_fast_corner(img, x, y, center, lo, hi) {
+                    candidates.push(Point2D::new(x as u16, y as u16));
+                }
+            }
+        }
+        candidates
+    }
+
+    fn is_fast_corner(
+        &self,
+        img: &ImageData,
+        x: usize,
+        y: usize,
+        _center: u8,
+        lo: u8,
+        hi: u8,
+    ) -> bool {
+        let w = usize::from(img.width);
+        let base = (y * w + x) as i32;
+
+        // Build a boolean ring: 1 = bright, -1 = dark, 0 = neither.
+        let ring: [i8; 16] = core::array::from_fn(|i| {
+            let idx = (base + self.fast_linear_offsets[i]) as usize;
+            let p = img.pixels[idx];
+            if p > hi { 1 } else if p < lo { -1 } else { 0 }
+        });
+
+        // Check for 9 consecutive elements with the same sign.
+        for start in 0..16 {
+            let bright = ring[start % 16] == 1
+                && (1..9).all(|k| ring[(start + k) % 16] == 1);
+            let dark = ring[start % 16] == -1
+                && (1..9).all(|k| ring[(start + k) % 16] == -1);
+            if bright || dark {
+                return true;
+            }
+        }
+        false
+    }
+
+    // ── Harris scoring and patch-based selection ──────────────────────────────
+
+    fn harris_select(&self, img: &ImageData, candidates: Vec<Point2D>) -> Vec<Point2D> {
+        let w = usize::from(img.width);
+        let h = usize::from(img.height);
+
+        // Score each candidate.
+        let mut scored: Vec<(Point2D, i64)> = candidates
+            .into_iter()
+            .map(|kp| {
+                let score = harris_response(img, usize::from(kp.x), usize::from(kp.y), w, h);
+                (kp, score)
+            })
+            .filter(|&(_, s)| s >= i64::from(config::HARRIS_THRESHOLD))
+            .collect();
+
+        // Spatial patch selection: divide into PATCH_SIZE × PATCH_SIZE bins.
+        let patch = usize::from(config::PATCH_SIZE);
+        let fpp = usize::from(config::FEATURES_PER_PATCH);
+        let cols = usize::from(img.width).div_ceil(patch);
+        let rows = usize::from(img.height).div_ceil(patch);
+        let n_bins = cols * rows;
+
+        let mut bins: Vec<Vec<(Point2D, i64)>> = vec![Vec::new(); n_bins];
+        for (kp, score) in scored.drain(..) {
+            let bx = usize::from(kp.x) / patch;
+            let by = usize::from(kp.y) / patch;
+            let bin = by * cols + bx;
+            if bin < n_bins {
+                bins[bin].push((kp, score));
+            }
+        }
+
+        let mut selected = Vec::with_capacity(usize::from(config::MAX_KEYPOINTS));
+        for bin in &mut bins {
+            bin.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            for &(kp, _) in bin.iter().take(fpp) {
+                if selected.len() < usize::from(config::MAX_KEYPOINTS) {
+                    selected.push(kp);
+                }
+            }
+        }
+        selected
+    }
+}
+
+// ── Harris response ────────────────────────────────────────────────────────────
+
+fn harris_response(img: &ImageData, x: usize, y: usize, w: usize, h: usize) -> i64 {
+    let hb = usize::from(config::HARRIS_BLOCK_SIZE as u16) / 2;
+    if x < hb + 1 || y < hb + 1 || x + hb + 1 >= w || y + hb + 1 >= h {
+        return 0;
+    }
+
+    let mut ixx: i64 = 0;
+    let mut iyy: i64 = 0;
+    let mut ixy: i64 = 0;
+
+    for dy in -(hb as i64)..=(hb as i64) {
+        for dx in -(hb as i64)..=(hb as i64) {
+            let cy = (y as i64 + dy) as usize;
+            let cx = (x as i64 + dx) as usize;
+            let ix = i64::from(img.pixels[cy * w + cx + 1])
+                - i64::from(img.pixels[cy * w + cx.saturating_sub(1)]);
+            let iy = i64::from(img.pixels[(cy + 1) * w + cx])
+                - i64::from(img.pixels[cy.saturating_sub(1) * w + cx]);
+            ixx += ix * ix;
+            iyy += iy * iy;
+            ixy += ix * iy;
+        }
+    }
+
+    // det(M) - k * trace(M)^2  with k = 0.04 scaled to integer arithmetic.
+    // k = 4/100; use 100 * det - 4 * trace^2 to keep integer.
+    let det = ixx * iyy - ixy * ixy;
+    let trace = ixx + iyy;
+    100 * det - 4 * trace * trace
+}
+
+// ── Gaussian blur ─────────────────────────────────────────────────────────────
+
+fn gaussian_blur(img: &ImageData) -> ImageData {
+    let w = usize::from(img.width);
+    let h = usize::from(img.height);
+    let mut out = vec![0_u8; w * h];
+
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let mut acc = 0_u32;
+            for (ki, &k) in GAUSS3.iter().enumerate() {
+                let dy = (ki / 3) as i64 - 1;
+                let dx = (ki % 3) as i64 - 1;
+                let py = (y as i64 + dy) as usize;
+                let px = (x as i64 + dx) as usize;
+                acc += u32::from(img.pixels[py * w + px]) * u32::from(k);
+            }
+            out[y * w + x] = (acc / 16) as u8;
+        }
+    }
+    // Copy border pixels unchanged.
+    for x in 0..w {
+        out[x] = img.pixels[x];
+        out[(h - 1) * w + x] = img.pixels[(h - 1) * w + x];
+    }
+    for y in 0..h {
+        out[y * w] = img.pixels[y * w];
+        out[y * w + w - 1] = img.pixels[y * w + w - 1];
+    }
+
+    ImageData {
+        width: img.width,
+        height: img.height,
+        pixels: out,
+    }
+}
+
+// ── BRIEF descriptor ──────────────────────────────────────────────────────────
+
+fn brief_descriptor(img: &ImageData, kp: &Point2D) -> OrbDescriptor {
+    let w = usize::from(img.width);
+    let h = usize::from(img.height);
+    let cx = usize::from(kp.x);
+    let cy = usize::from(kp.y);
+    let mut desc = [0_u32; 8];
+
+    for (bit_idx, &(x1, y1, x2, y2)) in BRIEF_PATTERN.iter().enumerate() {
+        let py1 = (cy as i32 + i32::from(y1)) as usize;
+        let px1 = (cx as i32 + i32::from(x1)) as usize;
+        let py2 = (cy as i32 + i32::from(y2)) as usize;
+        let px2 = (cx as i32 + i32::from(x2)) as usize;
+
+        // Bounds guard (should not trigger for well-placed keypoints).
+        if px1 >= w || py1 >= h || px2 >= w || py2 >= h {
+            continue;
+        }
+
+        let p1 = img.pixels[py1 * w + px1];
+        let p2 = img.pixels[py2 * w + px2];
+
+        if p1 < p2 {
+            desc[bit_idx / 32] |= 1 << (bit_idx % 32);
+        }
+    }
+    desc
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_checkerboard(w: u16, h: u16) -> ImageData {
+        let pixels: Vec<u8> = (0..usize::from(h))
+            .flat_map(|y| {
+                (0..usize::from(w)).map(move |x| {
+                    if (x + y) % 2 == 0 { 200_u8 } else { 50_u8 }
+                })
+            })
+            .collect();
+        ImageData::new(w, h, pixels).unwrap()
+    }
+
+    #[test]
+    fn detector_runs_without_error() {
+        let img = make_checkerboard(config::IMG_WIDTH, config::IMG_HEIGHT);
+        let det = OrbDetector::new(config::IMG_WIDTH);
+        let feats = det.detect(&img).unwrap();
+        // Descriptors should align with keypoints.
+        assert_eq!(feats.keypoints.len(), feats.descriptors.len());
+    }
+
+    #[test]
+    fn gaussian_blur_preserves_size() {
+        let img = make_checkerboard(config::IMG_WIDTH, config::IMG_HEIGHT);
+        let blurred = gaussian_blur(&img);
+        assert_eq!(blurred.width, img.width);
+        assert_eq!(blurred.height, img.height);
+        assert_eq!(blurred.pixels.len(), img.pixels.len());
+    }
+
+    #[test]
+    fn brief_descriptor_returns_nonzero_for_textured_patch() {
+        let img = make_checkerboard(config::IMG_WIDTH, config::IMG_HEIGHT);
+        let kp = Point2D::new(80, 60);
+        let d = brief_descriptor(&img, &kp);
+        let nonzero = d.iter().any(|&w| w != 0);
+        assert!(nonzero, "descriptor should have non-zero bits on a textured image");
+    }
+}

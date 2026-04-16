@@ -1,0 +1,359 @@
+//! IMU preintegration with analytical bias-correction Jacobians.
+//!
+//! Uses trapezoidal integration of gyroscope and accelerometer measurements
+//! to produce compact `(Δp, Δv, ΔR)` factors with first-order bias Jacobians.
+//! The formulation follows the C port and the LEVIO paper (Section III-D).
+
+use crate::config;
+use crate::types::{ImuBias, ImuMeasurement, Point3D};
+
+// ── SO(3) utilities ───────────────────────────────────────────────────────────
+
+/// Computes the exponential map Exp(ω) → R ∈ SO(3) for a rotation vector ω.
+///
+/// For `‖ω‖ < ε` the small-angle approximation `I + [ω]×` is used.
+#[must_use]
+pub fn exp_so3(omega: [f32; 3]) -> [f32; 9] {
+    let theta_sq = omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2];
+    let theta = theta_sq.sqrt();
+
+    if theta < config::NUMERICAL_ZERO_THRESHOLD {
+        // I + [ω]×
+        return [
+            1.0,       -omega[2],  omega[1],
+            omega[2],   1.0,      -omega[0],
+           -omega[1],   omega[0],  1.0,
+        ];
+    }
+
+    let sin_t = theta.sin();
+    let cos_t = theta.cos();
+    let inv_t = 1.0 / theta;
+    let k = [omega[0] * inv_t, omega[1] * inv_t, omega[2] * inv_t];
+
+    // Rodrigues: R = cos θ I + (1-cos θ) k kᵀ + sin θ [k]×
+    [
+        cos_t + (1.0 - cos_t) * k[0] * k[0],
+        (1.0 - cos_t) * k[0] * k[1] - sin_t * k[2],
+        (1.0 - cos_t) * k[0] * k[2] + sin_t * k[1],
+
+        (1.0 - cos_t) * k[1] * k[0] + sin_t * k[2],
+        cos_t + (1.0 - cos_t) * k[1] * k[1],
+        (1.0 - cos_t) * k[1] * k[2] - sin_t * k[0],
+
+        (1.0 - cos_t) * k[2] * k[0] - sin_t * k[1],
+        (1.0 - cos_t) * k[2] * k[1] + sin_t * k[0],
+        cos_t + (1.0 - cos_t) * k[2] * k[2],
+    ]
+}
+
+/// Multiplies two 3×3 rotation matrices (row-major).
+#[must_use]
+pub fn mat3_mul(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
+    core::array::from_fn(|idx| {
+        let r = idx / 3;
+        let c = idx % 3;
+        a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]
+    })
+}
+
+/// Applies a 3×3 rotation matrix to a 3-vector.
+#[must_use]
+pub fn mat3_vec(r: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
+    [
+        r[0] * v[0] + r[1] * v[1] + r[2] * v[2],
+        r[3] * v[0] + r[4] * v[1] + r[5] * v[2],
+        r[6] * v[0] + r[7] * v[1] + r[8] * v[2],
+    ]
+}
+
+/// Computes the 3×3 skew-symmetric (cross-product) matrix of a vector.
+#[must_use]
+#[rustfmt::skip]
+pub fn skew(v: [f32; 3]) -> [f32; 9] {
+    [  0.0, -v[2],  v[1],
+      v[2],   0.0, -v[0],
+     -v[1],  v[0],   0.0 ]
+}
+
+// ── Preintegration factor ─────────────────────────────────────────────────────
+
+/// A preintegrated IMU factor between two keyframes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImuFactor {
+    /// Integrated time interval (s).
+    pub dt: f32,
+    /// Integrated position delta Δp (m).
+    pub dp: Point3D,
+    /// Integrated velocity delta Δv (m/s).
+    pub dv: Point3D,
+    /// Integrated rotation delta ΔR (3×3 row-major).
+    pub dr: [f32; 9],
+}
+
+/// Extended factor including first-order bias-correction Jacobians.
+#[derive(Debug, Clone)]
+pub struct ImuFactorWithBias {
+    /// Core preintegrated factor.
+    pub base: ImuFactor,
+    /// ∂ΔR / ∂δbg (3×3, row-major).
+    pub j_r_bg: [f32; 9],
+    /// ∂Δp / ∂δbg (3×3, row-major).
+    pub j_p_bg: [f32; 9],
+    /// ∂Δp / ∂δba (3×3, row-major).
+    pub j_p_ba: [f32; 9],
+    /// ∂Δv / ∂δbg (3×3, row-major).
+    pub j_v_bg: [f32; 9],
+    /// ∂Δv / ∂δba (3×3, row-major).
+    pub j_v_ba: [f32; 9],
+}
+
+impl ImuFactorWithBias {
+    /// Returns a zero-initialised factor (identity rotation, zero increments).
+    #[must_use]
+    pub fn identity() -> Self {
+        let eye = [1.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        Self {
+            base: ImuFactor {
+                dt: 0.0,
+                dp: Point3D::default(),
+                dv: Point3D::default(),
+                dr: eye,
+            },
+            j_r_bg: [0.0; 9],
+            j_p_bg: [0.0; 9],
+            j_p_ba: [0.0; 9],
+            j_v_bg: [0.0; 9],
+            j_v_ba: [0.0; 9],
+        }
+    }
+}
+
+// ── ImuPreintegrator ──────────────────────────────────────────────────────────
+
+/// Stateful IMU preintegrator; call [`process`] for each batch of measurements
+/// between keyframes, then [`extract_and_reset`] to obtain the accumulated factor.
+#[derive(Debug, Clone)]
+pub struct ImuPreintegrator {
+    bias: ImuBias,
+    factor: ImuFactorWithBias,
+    prev_measurement: Option<ImuMeasurement>,
+}
+
+impl ImuPreintegrator {
+    /// Creates a new preintegrator with the provided initial bias.
+    #[must_use]
+    pub fn new(bias: ImuBias) -> Self {
+        Self {
+            bias,
+            factor: ImuFactorWithBias::identity(),
+            prev_measurement: None,
+        }
+    }
+
+    /// Returns the current bias estimate.
+    #[must_use]
+    pub fn bias(&self) -> ImuBias {
+        self.bias
+    }
+
+    /// Updates the bias and resets the preintegration state.
+    pub fn set_bias(&mut self, bias: ImuBias) {
+        self.bias = bias;
+        self.reset();
+    }
+
+    /// Resets the accumulated factor (e.g. after a new keyframe is inserted).
+    pub fn reset(&mut self) {
+        self.factor = ImuFactorWithBias::identity();
+        self.prev_measurement = None;
+    }
+
+    /// Integrates a batch of IMU measurements using trapezoidal integration.
+    pub fn process(&mut self, measurements: &[ImuMeasurement]) {
+        for &meas in measurements {
+            self.integrate_step(meas);
+        }
+    }
+
+    /// Returns the accumulated factor and resets for the next keyframe interval.
+    pub fn extract_and_reset(&mut self) -> ImuFactorWithBias {
+        let factor = self.factor.clone();
+        self.reset();
+        factor
+    }
+
+    /// Returns the current accumulated position delta and elapsed time without resetting.
+    #[must_use]
+    pub fn current_dp_dt(&self) -> (Point3D, f32) {
+        (self.factor.base.dp, self.factor.base.dt)
+    }
+
+    // ── Internal integration step ─────────────────────────────────────────────
+
+    fn integrate_step(&mut self, meas: ImuMeasurement) {
+        let Some(prev) = self.prev_measurement else {
+            self.prev_measurement = Some(meas);
+            return;
+        };
+
+        let dt = meas.timestamp - prev.timestamp;
+        if dt <= 0.0 || dt > 1.0 {
+            // Reject implausible intervals.
+            self.prev_measurement = Some(meas);
+            return;
+        }
+
+        let bg = [self.bias.gyro.x, self.bias.gyro.y, self.bias.gyro.z];
+        let ba = [self.bias.acc.x, self.bias.acc.y, self.bias.acc.z];
+
+        // Trapezoidal midpoint for gyroscope (bias-corrected).
+        let omega = [
+            0.5 * ((prev.gyro.x - bg[0]) + (meas.gyro.x - bg[0])),
+            0.5 * ((prev.gyro.y - bg[1]) + (meas.gyro.y - bg[1])),
+            0.5 * ((prev.gyro.z - bg[2]) + (meas.gyro.z - bg[2])),
+        ];
+
+        // Trapezoidal midpoint for accelerometer (bias-corrected).
+        let acc = [
+            0.5 * ((prev.acc.x - ba[0]) + (meas.acc.x - ba[0])),
+            0.5 * ((prev.acc.y - ba[1]) + (meas.acc.y - ba[1])),
+            0.5 * ((prev.acc.z - ba[2]) + (meas.acc.z - ba[2])),
+        ];
+
+        let omega_dt = [omega[0] * dt, omega[1] * dt, omega[2] * dt];
+        let d_rot = exp_so3(omega_dt);
+        let r_prev = self.factor.base.dr;
+        let r_new = mat3_mul(&r_prev, &d_rot);
+
+        // Rotate acceleration to world frame using mid-point rotation.
+        let r_mid = mat3_mul(&r_prev, &exp_so3([omega_dt[0] * 0.5, omega_dt[1] * 0.5, omega_dt[2] * 0.5]));
+        let acc_world = mat3_vec(&r_mid, acc);
+
+        // Update Δp, Δv.
+        let dv = self.factor.base.dv;
+        let new_dv = Point3D::new(
+            dv.x + acc_world[0] * dt,
+            dv.y + acc_world[1] * dt,
+            dv.z + acc_world[2] * dt,
+        );
+        let dp = self.factor.base.dp;
+        let new_dp = Point3D::new(
+            dp.x + dv.x * dt + 0.5 * acc_world[0] * dt * dt,
+            dp.y + dv.y * dt + 0.5 * acc_world[1] * dt * dt,
+            dp.z + dv.z * dt + 0.5 * acc_world[2] * dt * dt,
+        );
+
+        // Update bias Jacobians (first-order linearisation).
+        let sk_acc = skew(acc);
+        let dt_sq_half = 0.5 * dt * dt;
+
+        // J_v_ba += -R_prev * dt
+        // J_p_ba += -R_prev * dt^2/2
+        // J_v_bg += -R_prev * [acc]× * J_r_bg * dt   (simplified: ≈ -R * sk_acc * dt)
+        // J_p_bg += J_v_bg * dt
+        // J_r_bg += -R_prev * [ω]× * dt  (= dR * [-ω]×_normalised * dt)
+        for row in 0..3 {
+            for col in 0..3 {
+                let r_row = [r_prev[row * 3], r_prev[row * 3 + 1], r_prev[row * 3 + 2]];
+                // -R * e_col * dt
+                let neg_r_col_dt = -r_row[col] * dt;
+                self.factor.j_v_ba[row * 3 + col] += neg_r_col_dt;
+                self.factor.j_p_ba[row * 3 + col] += -r_row[col] * dt_sq_half;
+
+                // J_v_bg contribution: -R * sk_acc * J_r_bg * dt
+                let mut jvbg_update = 0.0_f32;
+                for k in 0..3 {
+                    jvbg_update -= r_row[k] * sk_acc[k * 3 + col] * dt;
+                }
+                self.factor.j_v_bg[row * 3 + col] += jvbg_update;
+                self.factor.j_p_bg[row * 3 + col] += self.factor.j_v_bg[row * 3 + col] * dt;
+
+                // J_r_bg: dR * (-[omega]× * dt) simplified
+                let sk_omega = skew(omega);
+                let mut jrbg_update = 0.0_f32;
+                for k in 0..3 {
+                    jrbg_update -= d_rot[row * 3 + k] * sk_omega[k * 3 + col] * dt;
+                }
+                self.factor.j_r_bg[row * 3 + col] += jrbg_update;
+            }
+        }
+
+        self.factor.base.dt += dt;
+        self.factor.base.dr = r_new;
+        self.factor.base.dv = new_dv;
+        self.factor.base.dp = new_dp;
+
+        self.prev_measurement = Some(meas);
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approx::assert_abs_diff_eq;
+
+    fn make_meas(t: f32, ax: f32, ay: f32, az: f32, gx: f32, gy: f32, gz: f32) -> ImuMeasurement {
+        ImuMeasurement {
+            timestamp: t,
+            acc: Point3D::new(ax, ay, az),
+            gyro: Point3D::new(gx, gy, gz),
+        }
+    }
+
+    #[test]
+    fn exp_so3_small_angle_is_near_identity() {
+        let eps = 1e-6_f32;
+        let r = exp_so3([eps, 0.0, 0.0]);
+        // Should be ≈ I
+        assert_abs_diff_eq!(r[0], 1.0, epsilon = 1e-4);
+        assert_abs_diff_eq!(r[4], 1.0, epsilon = 1e-4);
+        assert_abs_diff_eq!(r[8], 1.0, epsilon = 1e-4);
+    }
+
+    #[test]
+    fn exp_so3_rotation_is_orthogonal() {
+        let r = exp_so3([0.3_f32, 0.2, 0.1]);
+        let rt = [
+            r[0], r[3], r[6],
+            r[1], r[4], r[7],
+            r[2], r[5], r[8],
+        ];
+        let rrt = mat3_mul(&r, &rt);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert_abs_diff_eq!(rrt[i * 3 + j], if i == j { 1.0 } else { 0.0 }, epsilon = 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_gyro_zero_acc_stays_at_rest() {
+        let mut integrator = ImuPreintegrator::new(ImuBias::default());
+        let measurements: Vec<ImuMeasurement> = (0..10)
+            .map(|i| make_meas(i as f32 * 0.005, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+            .collect();
+        integrator.process(&measurements);
+        let factor = integrator.extract_and_reset();
+        assert_abs_diff_eq!(factor.base.dp.x, 0.0, epsilon = 1e-6);
+        assert_abs_diff_eq!(factor.base.dv.z, 0.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn constant_acceleration_integration() {
+        // Pure +x acceleration of 2 m/s² for 1 second (200 steps at 5 ms).
+        let mut integrator = ImuPreintegrator::new(ImuBias::default());
+        let steps = 201_u32;
+        let measurements: Vec<ImuMeasurement> = (0..steps)
+            .map(|i| make_meas(i as f32 * 0.005, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+            .collect();
+        integrator.process(&measurements);
+        let factor = integrator.extract_and_reset();
+        // Δp_x ≈ ½ a t² = 0.5 * 2 * 1² = 1.0 m
+        assert_abs_diff_eq!(factor.base.dp.x, 1.0, epsilon = 0.05);
+        // Δv_x ≈ a * t = 2 m/s
+        assert_abs_diff_eq!(factor.base.dv.x, 2.0, epsilon = 0.05);
+    }
+}
