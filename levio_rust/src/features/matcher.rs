@@ -83,10 +83,12 @@ impl BfMatcher {
             }
 
             if let Some(ti) = best_idx {
+                debug_assert!(u16::try_from(qi).is_ok(), "query index exceeds u16::MAX");
+                debug_assert!(u16::try_from(ti).is_ok(), "train index exceeds u16::MAX");
                 matches.push(FeatureMatch {
                     feat_idx0: qi as u16,
                     feat_idx1: ti as u16,
-                    score: best_dist.min(255) as u8,
+                    score: best_dist.min(u32::from(u8::MAX)) as u8,
                 });
             }
         }
@@ -121,9 +123,13 @@ impl BfMatcher {
 
 #[inline]
 fn pixel_distance_sq(a: &Point2D, b: &Point2D) -> u32 {
-    let dx = i32::from(a.x) - i32::from(b.x);
-    let dy = i32::from(a.y) - i32::from(b.y);
-    (dx * dx + dy * dy) as u32
+    // Use abs_diff (u16 → u16) then widen to u32 before squaring.
+    // Direct i32 subtraction risks overflow: 65535² > i32::MAX.
+    // u16::abs_diff stays in [0, 65535]; u32 square ≤ 4_294_836_225 < u32::MAX.
+    // saturating_add handles the extreme case where both axes are near u16::MAX.
+    let dx = u32::from(a.x.abs_diff(b.x));
+    let dy = u32::from(a.y.abs_diff(b.y));
+    (dx * dx).saturating_add(dy * dy)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

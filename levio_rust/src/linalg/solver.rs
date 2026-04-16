@@ -131,12 +131,20 @@ pub fn solve_linear_qr(a: &Matrix, b: &Matrix) -> Result<Matrix, LevioError> {
     let r_data = r.as_raw_slice_mut();
     let mut bvec: Vec<f32> = (0..m).map(|i| b.get_raw(i, 0)).collect();
 
+    // Pre-allocate Householder vector buffer once; reused each column to avoid
+    // n heap allocations in the inner loop (column count can be in the hundreds
+    // for the pose-graph normal equations).
+    let mut hh_buf = vec![0.0_f32; m];
+
     // Householder QR: process each column k.
     for k in 0..n {
         let len = m - k;
+        let hh = &mut hh_buf[..len];
 
-        // Extract column k, rows k..m.
-        let mut hh: Vec<f32> = (0..len).map(|i| r_data[(k + i) * n + k]).collect();
+        // Extract column k, rows k..m into hh.
+        for (i, v) in hh.iter_mut().enumerate() {
+            *v = r_data[(k + i) * n + k];
+        }
 
         // Compute the Householder vector.
         let col_norm: f32 = hh.iter().map(|v| v * v).sum::<f32>().sqrt();

@@ -133,15 +133,14 @@ impl OrbDetector {
         let w = usize::from(img.width);
         let h = usize::from(img.height);
         let border = usize::from(config::ORB_FAST_DETECT_BORDER);
-        let threshold = u16::from(config::FAST_THRESHOLD);
         let mut candidates = Vec::new();
 
         for y in border..(h - border) {
             for x in border..(w - border) {
                 let base = (y * w + x) as i32;
                 let center = img.pixels[y * w + x];
-                let lo = center.saturating_sub(threshold as u8);
-                let hi = center.saturating_add(threshold as u8);
+                let lo = center.saturating_sub(config::FAST_THRESHOLD);
+                let hi = center.saturating_add(config::FAST_THRESHOLD);
 
                 // Quick rejection: test compass points 0, 4, 8, 12.
                 // At least 3 of 4 must be outside [lo, hi] to proceed.
@@ -251,7 +250,7 @@ fn has_9_consecutive(mask: u16) -> bool {
 // ── Harris response ────────────────────────────────────────────────────────────
 
 fn harris_response(img: &ImageData, x: usize, y: usize, w: usize, h: usize) -> i64 {
-    let hb = (config::HARRIS_BLOCK_SIZE as usize) / 2;
+    let hb = usize::from(config::HARRIS_BLOCK_SIZE) / 2;
     if x < hb + 1 || y < hb + 1 || x + hb + 1 >= w || y + hb + 1 >= h {
         return 0;
     }
@@ -261,11 +260,11 @@ fn harris_response(img: &ImageData, x: usize, y: usize, w: usize, h: usize) -> i
     let mut iyy: i32 = 0;
     let mut ixy: i32 = 0;
 
-    for dy in -(hb as i64)..=(hb as i64) {
-        for dx in -(hb as i64)..=(hb as i64) {
-            let cy = (y as i64 + dy) as usize;
-            let cx = (x as i64 + dx) as usize;
-            // cx >= 1 and cy >= 1 are guaranteed by the border guard above.
+    // y >= hb + 1 and x >= hb + 1 from the border guard, so usize subtraction is safe.
+    for dy in 0..usize::from(config::HARRIS_BLOCK_SIZE) {
+        let cy = y - hb + dy;
+        for dx in 0..usize::from(config::HARRIS_BLOCK_SIZE) {
+            let cx = x - hb + dx;
             let ix = i32::from(img.pixels[cy * w + cx + 1])
                 - i32::from(img.pixels[cy * w + cx - 1]);
             let iy = i32::from(img.pixels[(cy + 1) * w + cx])
@@ -276,15 +275,15 @@ fn harris_response(img: &ImageData, x: usize, y: usize, w: usize, h: usize) -> i
         }
     }
 
-    // det(M) - k * trace(M)^2  with k = 0.04 scaled to integer arithmetic.
-    // k = 4/100; use 100 * det - 4 * trace^2 to keep integer.
-    // Products of sums can reach ~2.6 * 10^12, so widen to i64 here.
+    // det(M) - k·trace(M)²  with k = HARRIS_K_INT / HARRIS_SCORE_SCALE = 0.04.
+    // Scaled form: HARRIS_SCORE_SCALE·det - HARRIS_K_INT·trace² (all integers).
+    // Products of sums can reach ~2.6·10¹², so widen to i64 here.
     let ixx = i64::from(ixx);
     let iyy = i64::from(iyy);
     let ixy = i64::from(ixy);
     let det = ixx * iyy - ixy * ixy;
     let trace = ixx + iyy;
-    100 * det - 4 * trace * trace
+    config::HARRIS_SCORE_SCALE * det - config::HARRIS_K_INT * trace * trace
 }
 
 // ── Gaussian blur ─────────────────────────────────────────────────────────────

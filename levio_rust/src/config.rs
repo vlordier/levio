@@ -66,6 +66,11 @@ pub const L1_WORK_MEMORY_SIZE: usize = 110_000;
 pub const FAST_THRESHOLD: u8 = 20;
 /// Harris corner-response threshold (only corners above this are kept).
 pub const HARRIS_THRESHOLD: i32 = 5000;
+/// Scale factor applied to the Harris response to keep det/trace arithmetic in integers.
+/// The Harris formula `det - k·trace²` is computed as `HARRIS_SCORE_SCALE·det - HARRIS_K_INT·trace²`.
+pub const HARRIS_SCORE_SCALE: i64 = 100;
+/// Harris k parameter multiplied by `HARRIS_SCORE_SCALE` (k = 0.04 → k × 100 = 4).
+pub const HARRIS_K_INT: i64 = 4;
 /// Spatial patch size for distributed feature detection.
 pub const PATCH_SIZE: u16 = 8;
 /// Maximum features to retain per spatial patch.
