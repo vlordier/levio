@@ -113,10 +113,15 @@ impl PoseGraph {
 
         self.keyframe_poses.push(pose);
         self.keyframe_velocities.push(velocity);
+        debug_assert!(
+            u16::try_from(new_observations.len()).is_ok(),
+            "observation count exceeds u16::MAX"
+        );
         self.keyframe_obs_counts.push(new_observations.len() as u16);
         self.imu_factors.push(imu_factor);
 
         let n_new = new_observations.len();
+        debug_assert!(u32::try_from(n_new).is_ok(), "observation count exceeds u32::MAX");
         self.observations.extend(new_observations);
         self.stats.total_observations += n_new as u32;
         self.stats.total_keyframes += 1;
@@ -139,6 +144,7 @@ impl PoseGraph {
             self.world_descriptors.swap_remove(idx);
             self.world_point_ages.swap_remove(idx);
             // Invalidate observations referencing this point.
+            debug_assert!(u16::try_from(idx).is_ok(), "world point index exceeds u16::MAX");
             let wp_id = idx as u16;
             self.observations.retain(|o| o.wp_id != wp_id);
         }

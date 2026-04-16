@@ -127,7 +127,7 @@ impl PoseGraphOptimizer {
                 &j_pose, &j_point,
                 &res_vec, w,
                 pose_offset, pt_offset,
-            )?;
+            );
         }
 
         // IMU factor terms (regularise pose estimates).
@@ -223,34 +223,33 @@ fn compute_reprojection_jacobian(
         [pose[8], pose[9], pose[10]],
     ];
 
-    // J_point (2×3): chain rule d(proj)/d(wp)
+    // J_point (2×3): chain rule d(proj)/d(wp).
+    // dpx_dx[1] = 0 and dpy_dy[0] = 0 are eliminated at compile time.
     let j_pt = [
         [
-            dpx_dx[0]*r[0][0] + dpx_dx[1]*r[1][0] + dpx_dx[2]*r[2][0],
-            dpx_dx[0]*r[0][1] + dpx_dx[1]*r[1][1] + dpx_dx[2]*r[2][1],
-            dpx_dx[0]*r[0][2] + dpx_dx[1]*r[1][2] + dpx_dx[2]*r[2][2],
+            dpx_dx[0] * r[0][0] + dpx_dx[2] * r[2][0],
+            dpx_dx[0] * r[0][1] + dpx_dx[2] * r[2][1],
+            dpx_dx[0] * r[0][2] + dpx_dx[2] * r[2][2],
         ],
         [
-            dpy_dy[0]*r[0][0] + dpy_dy[1]*r[1][0] + dpy_dy[2]*r[2][0],
-            dpy_dy[0]*r[0][1] + dpy_dy[1]*r[1][1] + dpy_dy[2]*r[2][1],
-            dpy_dy[0]*r[0][2] + dpy_dy[1]*r[1][2] + dpy_dy[2]*r[2][2],
+            dpy_dy[1] * r[1][0] + dpy_dy[2] * r[2][0],
+            dpy_dy[1] * r[1][1] + dpy_dy[2] * r[2][1],
+            dpy_dy[1] * r[1][2] + dpy_dy[2] * r[2][2],
         ],
     ];
 
     // J_pose (2×6): [d/dt | d/dtheta]
-    // d(proj)/d(t) = d(proj)/d(xyz_cam) * d(xyz_cam)/d(t) = J_proj * I
-    // d(proj)/d(theta) = d(proj)/d(xyz_cam) * d(xyz_cam)/d(theta)
-    //                  = J_proj * [-[x_cam]×]
-    let skew_xcam = [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]];
-
+    // d(proj)/d(t)     = J_proj * I
+    // d(proj)/d(theta) = J_proj * [-[x_cam]×]  (cross-product form, no array alloc)
     let j_pose_row = |proj_row: &[f32; 3]| -> [f32; 6] {
-        let dt = [proj_row[0], proj_row[1], proj_row[2]];
-        let dtheta = [
-            -(proj_row[0]*skew_xcam[0][0] + proj_row[1]*skew_xcam[1][0] + proj_row[2]*skew_xcam[2][0]),
-            -(proj_row[0]*skew_xcam[0][1] + proj_row[1]*skew_xcam[1][1] + proj_row[2]*skew_xcam[2][1]),
-            -(proj_row[0]*skew_xcam[0][2] + proj_row[1]*skew_xcam[1][2] + proj_row[2]*skew_xcam[2][2]),
-        ];
-        [dt[0], dt[1], dt[2], dtheta[0], dtheta[1], dtheta[2]]
+        [
+            proj_row[0],
+            proj_row[1],
+            proj_row[2],
+            proj_row[2] * y - proj_row[1] * z,
+            proj_row[0] * z - proj_row[2] * x,
+            proj_row[1] * x - proj_row[0] * y,
+        ]
     };
 
     let j_pose = [j_pose_row(&dpx_dx), j_pose_row(&dpy_dy)];
@@ -258,6 +257,10 @@ fn compute_reprojection_jacobian(
     (res, j_pose, j_pt)
 }
 
+/// # Safety
+/// Caller must guarantee `pose_off + 5 < h.nrows()` and `pt_off + 2 < h.nrows()`.
+/// `build_normal_equations` ensures this via the prior `pose_idx < n_poses` /
+/// `wp_idx < n_pts` guards and the `state_dim = n_poses*6 + n_pts*3` invariant.
 fn accumulate_hessian(
     h: &mut Matrix,
     g: &mut Matrix,
@@ -267,43 +270,41 @@ fn accumulate_hessian(
     weight: f32,
     pose_off: usize,
     pt_off: usize,
-) -> Result<(), LevioError> {
-    // H += Jᵀ W J,  g += Jᵀ W r
+) {
+    // H += Jᵀ W J,  g += Jᵀ W r  (bounds already checked by caller)
     // Pose block (6×6).
     for i in 0..6 {
         for j in 0..6 {
-            let val = h.get(pose_off + i, pose_off + j)?
+            let val = h.get_raw(pose_off + i, pose_off + j)
                 + weight * (j_pose[0][i] * j_pose[0][j] + j_pose[1][i] * j_pose[1][j]);
-            h.set(pose_off + i, pose_off + j, val)?;
+            h.set_raw(pose_off + i, pose_off + j, val);
         }
-        let gv = g.get(pose_off + i, 0)?
+        let gv = g.get_raw(pose_off + i, 0)
             + weight * (j_pose[0][i] * residual[0] + j_pose[1][i] * residual[1]);
-        g.set(pose_off + i, 0, gv)?;
+        g.set_raw(pose_off + i, 0, gv);
     }
 
     // Point block (3×3).
     for i in 0..3 {
         for j in 0..3 {
-            let val = h.get(pt_off + i, pt_off + j)?
+            let val = h.get_raw(pt_off + i, pt_off + j)
                 + weight * (j_pt[0][i] * j_pt[0][j] + j_pt[1][i] * j_pt[1][j]);
-            h.set(pt_off + i, pt_off + j, val)?;
+            h.set_raw(pt_off + i, pt_off + j, val);
         }
-        let gv = g.get(pt_off + i, 0)?
+        let gv = g.get_raw(pt_off + i, 0)
             + weight * (j_pt[0][i] * residual[0] + j_pt[1][i] * residual[1]);
-        g.set(pt_off + i, 0, gv)?;
+        g.set_raw(pt_off + i, 0, gv);
     }
 
     // Off-diagonal pose–point block.
     for i in 0..6 {
         for j in 0..3 {
-            let v1 = h.get(pose_off + i, pt_off + j)?
+            let v1 = h.get_raw(pose_off + i, pt_off + j)
                 + weight * (j_pose[0][i] * j_pt[0][j] + j_pose[1][i] * j_pt[1][j]);
-            h.set(pose_off + i, pt_off + j, v1)?;
-            h.set(pt_off + j, pose_off + i, v1)?;
+            h.set_raw(pose_off + i, pt_off + j, v1);
+            h.set_raw(pt_off + j, pose_off + i, v1);
         }
     }
-
-    Ok(())
 }
 
 fn add_imu_regularisation(

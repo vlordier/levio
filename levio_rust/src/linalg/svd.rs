@@ -82,8 +82,12 @@ pub fn jacobi_eigen(
         a[p * n + q] = 0.0;
         a[q * n + p] = 0.0;
 
-        // Symmetric update of remaining rows/columns.
+        // Accumulate rotation in V and update symmetric off-diagonal elements in one pass.
         for r in 0..n {
+            let vrp = v[r * n + p];
+            let vrq = v[r * n + q];
+            v[r * n + p] = c * vrp - s * vrq;
+            v[r * n + q] = s * vrp + c * vrq;
             if r == p || r == q {
                 continue;
             }
@@ -95,14 +99,6 @@ pub fn jacobi_eigen(
             a[p * n + r] = new_rp;
             a[r * n + q] = new_rq;
             a[q * n + r] = new_rq;
-        }
-
-        // Accumulate rotation in V.
-        for r in 0..n {
-            let vrp = v[r * n + p];
-            let vrq = v[r * n + q];
-            v[r * n + p] = c * vrp - s * vrq;
-            v[r * n + q] = s * vrp + c * vrq;
         }
     }
 
