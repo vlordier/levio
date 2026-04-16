@@ -15,6 +15,7 @@ log/
 
 # Build
 build/
+levio_rust/target/
 
 # IDE
 .vscode/
