@@ -133,7 +133,8 @@ impl OrbDetector {
         let w = usize::from(img.width);
         let h = usize::from(img.height);
         let border = usize::from(config::ORB_FAST_DETECT_BORDER);
-        let mut candidates = Vec::new();
+        // Pre-allocate conservatively; avoids repeated reallocs during FAST scan.
+        let mut candidates = Vec::with_capacity(usize::from(config::MAX_KEYPOINTS));
 
         for y in border..(h - border) {
             for x in border..(w - border) {

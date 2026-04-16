@@ -127,9 +127,12 @@ pub fn solve_linear_qr(a: &Matrix, b: &Matrix) -> Result<Matrix, LevioError> {
     }
 
     // Work copies.
+    // to_contiguous() fast-paths the non-transposed case as clone().
     let mut r = a.to_contiguous();
     let r_data = r.as_raw_slice_mut();
-    let mut bvec: Vec<f32> = (0..m).map(|i| b.get_raw(i, 0)).collect();
+    // b is always m×1 (or its transpose 1×m); in both cases data[i] == get_raw(i,0)
+    // since a single column/row matrix has the same physical and logical ordering.
+    let mut bvec: Vec<f32> = b.as_raw_slice().to_vec();
 
     // Pre-allocate Householder vector buffer once; reused each column to avoid
     // n heap allocations in the inner loop (column count can be in the hundreds

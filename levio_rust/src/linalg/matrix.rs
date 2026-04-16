@@ -121,18 +121,22 @@ impl Matrix {
 
     /// Materialises a logically-transposed matrix into a new contiguous row-major layout.
     ///
-    /// If `self.transposed == false`, this is equivalent to `self.clone()`.
+    /// If `self.transposed == false`, the data is already contiguous so this
+    /// returns a clone without any element-by-element copying.
     #[must_use]
     pub fn to_contiguous(&self) -> Self {
-        let r = self.nrows();
-        let c = self.ncols();
-        let mut out = Self::zeros(r, c);
-        for i in 0..r {
-            for j in 0..c {
-                out.set_raw(i, j, self.get_raw(i, j));
+        if self.transposed {
+            let r = self.nrows();
+            let c = self.ncols();
+            let mut out = Self::zeros(r, c);
+            for i in 0..r {
+                for j in 0..c {
+                    out.set_raw(i, j, self.get_raw(i, j));
+                }
             }
+            return out;
         }
-        out
+        self.clone()
     }
 
     // ── In-Place Operations ───────────────────────────────────────────────────
@@ -213,8 +217,8 @@ impl Matrix {
         let mut out = Self::zeros(m, n);
 
         if !self.transposed && !rhs.transposed {
-            // Fast path: contiguous row-major × contiguous row-major.
-            // i-k-j order keeps all three inner accesses stride-1 for the compiler.
+            // Fast path: A (m×k) × B (k×n), both row-major.
+            // i-k-j loop order keeps all three inner accesses stride-1.
             let a = &self.data;
             let b = &rhs.data;
             let c = &mut out.data;
@@ -224,6 +228,23 @@ impl Matrix {
                     for j in 0..n {
                         c[i * n + j] += a_il * b[l * n + j];
                     }
+                }
+            }
+        } else if !self.transposed && rhs.transposed {
+            // Fast path: A (m×k) × Bᵀ where B is physically n×k (row-major).
+            // result[i][j] = dot(row i of A, row j of B) — both rows are stride-1.
+            // Covers: u·Wᵀ, V·Uᵀ, B·Aᵀ in SVD/essential/EPnP.
+            let a = &self.data;
+            let b = &rhs.data;      // physical layout: n rows × k cols
+            let bk = rhs.phys_cols; // = k (original cols, now inner dimension)
+            let c = &mut out.data;
+            for i in 0..m {
+                for j in 0..n {
+                    let mut sum = 0.0_f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b[j * bk + l];
+                    }
+                    c[i * n + j] = sum;
                 }
             }
         } else {
@@ -306,12 +327,24 @@ impl Matrix {
         let m = self.nrows();
         let k = self.ncols();
         let mut out = vec![0.0_f32; m];
-        for i in 0..m {
-            let mut sum = 0.0_f32;
-            for j in 0..k {
-                sum += self.get_raw(i, j) * b[j];
+        if self.transposed {
+            for i in 0..m {
+                let mut sum = 0.0_f32;
+                for j in 0..k {
+                    sum += self.get_raw(i, j) * b[j];
+                }
+                out[i] = sum;
             }
-            out[i] = sum;
+        } else {
+            // Fast path: direct slice access, no get_raw branch per element.
+            let data = &self.data;
+            for i in 0..m {
+                let mut sum = 0.0_f32;
+                for j in 0..k {
+                    sum += data[i * k + j] * b[j];
+                }
+                out[i] = sum;
+            }
         }
         Ok(out)
     }
