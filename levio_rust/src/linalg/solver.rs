@@ -35,7 +35,16 @@ pub fn solve_linear_gaussian(
         });
     }
 
-    let mut rhs = b.to_vec();
+    // Stack buffer covers all VIO use cases (n=3); heap fallback for larger n.
+    let mut rhs_buf = [0.0_f32; 16];
+    let mut rhs_heap;
+    let rhs: &mut [f32] = if n <= 16 {
+        rhs_buf[..n].copy_from_slice(b);
+        &mut rhs_buf[..n]
+    } else {
+        rhs_heap = b.to_vec();
+        &mut rhs_heap
+    };
 
     // Forward elimination with partial pivoting.
     for col in 0..n {

@@ -127,7 +127,6 @@ impl PoseGraphOptimizer {
                 &j_pose, &j_point,
                 &res_vec, w,
                 pose_offset, pt_offset,
-                state_dim,
             )?;
         }
 
@@ -144,7 +143,6 @@ impl PoseGraphOptimizer {
                 &graph.keyframe_poses[i],
                 &graph.keyframe_poses[i + 1],
                 pose_offset_i, pose_offset_j,
-                state_dim,
             )?;
             total_cost += imu_factor_cost(factor, &graph.keyframe_poses[i], &graph.keyframe_poses[i + 1]);
         }
@@ -269,7 +267,6 @@ fn accumulate_hessian(
     weight: f32,
     pose_off: usize,
     pt_off: usize,
-    _state_dim: usize,
 ) -> Result<(), LevioError> {
     // H += Jᵀ W J,  g += Jᵀ W r
     // Pose block (6×6).
@@ -317,7 +314,6 @@ fn add_imu_regularisation(
     pose_j: &Pose,
     off_i: usize,
     off_j: usize,
-    _state_dim: usize,
 ) -> Result<(), LevioError> {
     // Lightweight IMU position residual: Δp - (p_j - p_i)
     let dp = factor.base.dp;

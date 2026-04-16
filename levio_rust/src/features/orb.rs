@@ -249,23 +249,24 @@ impl OrbDetector {
 // ── Harris response ────────────────────────────────────────────────────────────
 
 fn harris_response(img: &ImageData, x: usize, y: usize, w: usize, h: usize) -> i64 {
-    let hb = usize::from(config::HARRIS_BLOCK_SIZE as u16) / 2;
+    let hb = (config::HARRIS_BLOCK_SIZE as usize) / 2;
     if x < hb + 1 || y < hb + 1 || x + hb + 1 >= w || y + hb + 1 >= h {
         return 0;
     }
 
-    let mut ixx: i64 = 0;
-    let mut iyy: i64 = 0;
-    let mut ixy: i64 = 0;
+    // Accumulate in i32: per-pixel max is 255²=65025; block max 25×65025≈1.6M << 2^31.
+    let mut ixx: i32 = 0;
+    let mut iyy: i32 = 0;
+    let mut ixy: i32 = 0;
 
     for dy in -(hb as i64)..=(hb as i64) {
         for dx in -(hb as i64)..=(hb as i64) {
             let cy = (y as i64 + dy) as usize;
             let cx = (x as i64 + dx) as usize;
-            let ix = i64::from(img.pixels[cy * w + cx + 1])
-                - i64::from(img.pixels[cy * w + cx.saturating_sub(1)]);
-            let iy = i64::from(img.pixels[(cy + 1) * w + cx])
-                - i64::from(img.pixels[cy.saturating_sub(1) * w + cx]);
+            let ix = i32::from(img.pixels[cy * w + cx + 1])
+                - i32::from(img.pixels[cy * w + cx.saturating_sub(1)]);
+            let iy = i32::from(img.pixels[(cy + 1) * w + cx])
+                - i32::from(img.pixels[cy.saturating_sub(1) * w + cx]);
             ixx += ix * ix;
             iyy += iy * iy;
             ixy += ix * iy;
@@ -274,6 +275,10 @@ fn harris_response(img: &ImageData, x: usize, y: usize, w: usize, h: usize) -> i
 
     // det(M) - k * trace(M)^2  with k = 0.04 scaled to integer arithmetic.
     // k = 4/100; use 100 * det - 4 * trace^2 to keep integer.
+    // Products of sums can reach ~2.6 * 10^12, so widen to i64 here.
+    let ixx = i64::from(ixx);
+    let iyy = i64::from(iyy);
+    let ixy = i64::from(ixy);
     let det = ixx * iyy - ixy * ixy;
     let trace = ixx + iyy;
     100 * det - 4 * trace * trace

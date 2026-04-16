@@ -247,16 +247,8 @@ impl Matrix {
     /// - only computes the upper triangle then mirrors it (~half the work)
     #[must_use]
     pub fn ata(&self) -> Self {
-        let m = self.nrows();
         let n = self.ncols();
-        let mut data = vec![0.0_f32; n * n];
-        for i in 0..n {
-            for j in i..n {
-                let s: f32 = (0..m).map(|k| self.get_raw(k, i) * self.get_raw(k, j)).sum();
-                data[i * n + j] = s;
-                data[j * n + i] = s;
-            }
-        }
+        let data = self.ata_inner();
         Self { phys_rows: n, phys_cols: n, transposed: false, data }
     }
 
@@ -265,6 +257,10 @@ impl Matrix {
     /// Used by callers (Jacobi SVD, EPnP) that need a mutable flat buffer to
     /// pass to in-place linear algebra routines, saving one extra clone.
     pub(crate) fn ata_data(&self) -> Vec<f32> {
+        self.ata_inner()
+    }
+
+    fn ata_inner(&self) -> Vec<f32> {
         let m = self.nrows();
         let n = self.ncols();
         let mut data = vec![0.0_f32; n * n];

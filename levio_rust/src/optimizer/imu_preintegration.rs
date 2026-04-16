@@ -29,32 +29,40 @@ pub fn exp_so3(omega: [f32; 3]) -> [f32; 9] {
     let sin_t = theta.sin();
     let cos_t = theta.cos();
     let inv_t = 1.0 / theta;
-    let k = [omega[0] * inv_t, omega[1] * inv_t, omega[2] * inv_t];
+    let kx = omega[0] * inv_t;
+    let ky = omega[1] * inv_t;
+    let kz = omega[2] * inv_t;
 
     // Rodrigues: R = cos θ I + (1-cos θ) k kᵀ + sin θ [k]×
+    // CSE: precompute shared sub-expressions to avoid 6 redundant products.
+    let omc = 1.0 - cos_t;
+    let kxy = omc * kx * ky;
+    let kxz = omc * kx * kz;
+    let kyz = omc * ky * kz;
+    let skx = sin_t * kx;
+    let sky = sin_t * ky;
+    let skz = sin_t * kz;
     [
-        cos_t + (1.0 - cos_t) * k[0] * k[0],
-        (1.0 - cos_t) * k[0] * k[1] - sin_t * k[2],
-        (1.0 - cos_t) * k[0] * k[2] + sin_t * k[1],
-
-        (1.0 - cos_t) * k[1] * k[0] + sin_t * k[2],
-        cos_t + (1.0 - cos_t) * k[1] * k[1],
-        (1.0 - cos_t) * k[1] * k[2] - sin_t * k[0],
-
-        (1.0 - cos_t) * k[2] * k[0] - sin_t * k[1],
-        (1.0 - cos_t) * k[2] * k[1] + sin_t * k[0],
-        cos_t + (1.0 - cos_t) * k[2] * k[2],
+        cos_t + omc * kx * kx,  kxy - skz,               kxz + sky,
+        kxy + skz,               cos_t + omc * ky * ky,   kyz - skx,
+        kxz - sky,               kyz + skx,               cos_t + omc * kz * kz,
     ]
 }
 
 /// Multiplies two 3×3 rotation matrices (row-major).
 #[must_use]
 pub fn mat3_mul(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
-    core::array::from_fn(|idx| {
-        let r = idx / 3;
-        let c = idx % 3;
-        a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]
-    })
+    [
+        a[0]*b[0] + a[1]*b[3] + a[2]*b[6],
+        a[0]*b[1] + a[1]*b[4] + a[2]*b[7],
+        a[0]*b[2] + a[1]*b[5] + a[2]*b[8],
+        a[3]*b[0] + a[4]*b[3] + a[5]*b[6],
+        a[3]*b[1] + a[4]*b[4] + a[5]*b[7],
+        a[3]*b[2] + a[4]*b[5] + a[5]*b[8],
+        a[6]*b[0] + a[7]*b[3] + a[8]*b[6],
+        a[6]*b[1] + a[7]*b[4] + a[8]*b[7],
+        a[6]*b[2] + a[7]*b[5] + a[8]*b[8],
+    ]
 }
 
 /// Applies a 3×3 rotation matrix to a 3-vector.

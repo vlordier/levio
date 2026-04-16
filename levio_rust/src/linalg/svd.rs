@@ -27,11 +27,9 @@ pub fn jacobi_eigen(
     max_iterations: usize,
     tolerance: f32,
 ) -> Result<(), LevioError> {
-    // Initialise V = I
+    // Initialise V = I  (caller zero-initialises the Vec; only set diagonal).
     for i in 0..n {
-        for j in 0..n {
-            v[i * n + j] = if i == j { 1.0 } else { 0.0 };
-        }
+        v[i * n + i] = 1.0;
     }
 
     for iter in 0..max_iterations {
