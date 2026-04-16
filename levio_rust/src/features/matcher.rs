@@ -11,10 +11,20 @@ use crate::types::{FeatureMatch, OrbDescriptor, OrbFeatures, Point2D};
 
 /// Computes the Hamming distance (number of differing bits) between two
 /// 256-bit ORB descriptors packed as `[u32; 8]`.
+///
+/// Fully unrolled to let the compiler see all 8 XOR+popcount operations at once
+/// and potentially emit a single SIMD instruction.
 #[inline]
 #[must_use]
 pub fn hamming_distance(a: &OrbDescriptor, b: &OrbDescriptor) -> u32 {
-    a.iter().zip(b.iter()).map(|(x, y)| (x ^ y).count_ones()).sum()
+    (a[0] ^ b[0]).count_ones()
+        + (a[1] ^ b[1]).count_ones()
+        + (a[2] ^ b[2]).count_ones()
+        + (a[3] ^ b[3]).count_ones()
+        + (a[4] ^ b[4]).count_ones()
+        + (a[5] ^ b[5]).count_ones()
+        + (a[6] ^ b[6]).count_ones()
+        + (a[7] ^ b[7]).count_ones()
 }
 
 // ── BfMatcher ────────────────────────────────────────────────────────────────
@@ -66,6 +76,9 @@ impl BfMatcher {
                 if dist < best_dist {
                     best_dist = dist;
                     best_idx = Some(ti);
+                    if best_dist == 0 {
+                        break; // perfect match — can't improve further
+                    }
                 }
             }
 

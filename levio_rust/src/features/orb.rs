@@ -76,10 +76,6 @@ const FAST_CIRCLE: [(i16, i16); 16] = [
     (-3, 0),(-3, -1),(-2, -2),(-1, -3),
 ];
 
-// ── 3×3 Gaussian kernel (σ≈0.85, sum=16) ────────────────────────────────────
-
-const GAUSS3: [u16; 9] = [1, 2, 1, 2, 4, 2, 1, 2, 1];
-
 // ── OrbDetector ──────────────────────────────────────────────────────────────
 
 /// Stateless ORB detector.
@@ -127,16 +123,8 @@ impl OrbDetector {
         let keypoints = self.harris_select(img, candidates);
 
         // Step 4: BRIEF descriptors.
-        let mut features = OrbFeatures {
-            keypoints: keypoints.clone(),
-            descriptors: Vec::with_capacity(keypoints.len()),
-        };
-        for kp in &features.keypoints.clone() {
-            let desc = brief_descriptor(&blurred, kp);
-            features.descriptors.push(desc);
-        }
-
-        Ok(features)
+        let descriptors = keypoints.iter().map(|kp| brief_descriptor(&blurred, kp)).collect();
+        Ok(OrbFeatures { keypoints, descriptors })
     }
 
     // ── FAST detection ────────────────────────────────────────────────────────
@@ -150,19 +138,20 @@ impl OrbDetector {
 
         for y in border..(h - border) {
             for x in border..(w - border) {
+                let base = (y * w + x) as i32;
                 let center = img.pixels[y * w + x];
                 let lo = center.saturating_sub(threshold as u8);
                 let hi = center.saturating_add(threshold as u8);
 
-                // Quick rejection: test positions 0, 4, 8, 12.
-                let fast_count = [0usize, 4, 8, 12].iter().filter(|&&i| {
-                    let offset = self.fast_linear_offsets[i];
-                    let idx = (y as i32 * w as i32 + x as i32 + offset) as usize;
-                    let p = img.pixels[idx];
-                    p > hi || p < lo
-                }).count();
-
-                if fast_count < 3 {
+                // Quick rejection: test compass points 0, 4, 8, 12.
+                // At least 3 of 4 must be outside [lo, hi] to proceed.
+                let pix = |off: i32| img.pixels[(base + off) as usize];
+                let out = |p: u8| p > hi || p < lo;
+                let n = out(pix(self.fast_linear_offsets[0])) as u8
+                    + out(pix(self.fast_linear_offsets[4])) as u8
+                    + out(pix(self.fast_linear_offsets[8])) as u8
+                    + out(pix(self.fast_linear_offsets[12])) as u8;
+                if n < 3 {
                     continue;
                 }
 
@@ -187,20 +176,24 @@ impl OrbDetector {
         let w = usize::from(img.width);
         let base = (y * w + x) as i32;
 
-        // Build a boolean ring: 1 = bright, -1 = dark, 0 = neither.
+        // Build a 1 = bright, -1 = dark, 0 = neither ring.
         let ring: [i8; 16] = core::array::from_fn(|i| {
-            let idx = (base + self.fast_linear_offsets[i]) as usize;
-            let p = img.pixels[idx];
+            let p = img.pixels[(base + self.fast_linear_offsets[i]) as usize];
             if p > hi { 1 } else if p < lo { -1 } else { 0 }
         });
 
-        // Check for 9 consecutive elements with the same sign.
+        // Double the ring to avoid modulo in the consecutive-9 scan.
+        let mut r = [0_i8; 32];
+        r[..16].copy_from_slice(&ring);
+        r[16..].copy_from_slice(&ring);
+
         for start in 0..16 {
-            let bright = ring[start % 16] == 1
-                && (1..9).all(|k| ring[(start + k) % 16] == 1);
-            let dark = ring[start % 16] == -1
-                && (1..9).all(|k| ring[(start + k) % 16] == -1);
-            if bright || dark {
+            let v = r[start];
+            if v != 0
+                && r[start+1]==v && r[start+2]==v && r[start+3]==v
+                && r[start+4]==v && r[start+5]==v && r[start+6]==v
+                && r[start+7]==v && r[start+8]==v
+            {
                 return true;
             }
         }
@@ -287,47 +280,65 @@ fn harris_response(img: &ImageData, x: usize, y: usize, w: usize, h: usize) -> i
 }
 
 // ── Gaussian blur ─────────────────────────────────────────────────────────────
+//
+// Separable 3×3 kernel [1,2,1]ᵀ[1,2,1] / 16.
+// Two passes (horizontal then vertical) halve the per-pixel work vs. a
+// single 3×3 convolution while producing identical integer results.
 
 fn gaussian_blur(img: &ImageData) -> ImageData {
     let w = usize::from(img.width);
     let h = usize::from(img.height);
-    let mut out = vec![0_u8; w * h];
+    let src = &img.pixels;
 
-    for y in 1..(h - 1) {
+    // ── Pass 1 – horizontal: temp[y,x] = src[y,x-1] + 2·src[y,x] + src[y,x+1] ──
+    // Border columns are set to 4× the source value so that the vertical pass
+    // produces the original pixel after dividing by 16 (4×4 = 16).
+    let mut temp = vec![0_u16; w * h];
+    for y in 0..h {
+        let row = y * w;
+        temp[row]         = u16::from(src[row]) * 4;
+        temp[row + w - 1] = u16::from(src[row + w - 1]) * 4;
         for x in 1..(w - 1) {
-            let mut acc = 0_u32;
-            for (ki, &k) in GAUSS3.iter().enumerate() {
-                let dy = (ki / 3) as i64 - 1;
-                let dx = (ki % 3) as i64 - 1;
-                let py = (y as i64 + dy) as usize;
-                let px = (x as i64 + dx) as usize;
-                acc += u32::from(img.pixels[py * w + px]) * u32::from(k);
-            }
-            out[y * w + x] = (acc / 16) as u8;
+            temp[row + x] = u16::from(src[row + x - 1])
+                + u16::from(src[row + x]) * 2
+                + u16::from(src[row + x + 1]);
         }
     }
-    // Copy border pixels unchanged.
+
+    // ── Pass 2 – vertical: out[y,x] = (temp[y-1,x] + 2·temp[y,x] + temp[y+1,x]) >> 4 ──
+    let mut out = vec![0_u8; w * h];
     for x in 0..w {
-        out[x] = img.pixels[x];
-        out[(h - 1) * w + x] = img.pixels[(h - 1) * w + x];
+        out[x]               = src[x];
+        out[(h - 1) * w + x] = src[(h - 1) * w + x];
     }
-    for y in 0..h {
-        out[y * w] = img.pixels[y * w];
-        out[y * w + w - 1] = img.pixels[y * w + w - 1];
+    for y in 1..(h - 1) {
+        let row = y * w;
+        out[row]         = src[row];
+        out[row + w - 1] = src[row + w - 1];
+        for x in 1..(w - 1) {
+            let v = u32::from(temp[(y - 1) * w + x])
+                + u32::from(temp[y * w + x]) * 2
+                + u32::from(temp[(y + 1) * w + x]);
+            out[row + x] = (v >> 4) as u8;
+        }
     }
 
-    ImageData {
-        width: img.width,
-        height: img.height,
-        pixels: out,
-    }
+    ImageData { width: img.width, height: img.height, pixels: out }
 }
 
 // ── BRIEF descriptor ──────────────────────────────────────────────────────────
 
 fn brief_descriptor(img: &ImageData, kp: &Point2D) -> OrbDescriptor {
+    // Keypoints originate from fast_detect which uses border = 18.
+    // Max BRIEF pattern offset is 13, so all accesses are guaranteed in-bounds.
+    debug_assert!(
+        usize::from(kp.x) >= 13 && usize::from(kp.y) >= 13
+            && usize::from(kp.x) + 13 < usize::from(img.width)
+            && usize::from(kp.y) + 13 < usize::from(img.height),
+        "keypoint too close to image border for BRIEF"
+    );
+
     let w = usize::from(img.width);
-    let h = usize::from(img.height);
     let cx = usize::from(kp.x);
     let cy = usize::from(kp.y);
     let mut desc = [0_u32; 8];
@@ -338,16 +349,8 @@ fn brief_descriptor(img: &ImageData, kp: &Point2D) -> OrbDescriptor {
         let py2 = (cy as i32 + i32::from(y2)) as usize;
         let px2 = (cx as i32 + i32::from(x2)) as usize;
 
-        // Bounds guard (should not trigger for well-placed keypoints).
-        if px1 >= w || py1 >= h || px2 >= w || py2 >= h {
-            continue;
-        }
-
-        let p1 = img.pixels[py1 * w + px1];
-        let p2 = img.pixels[py2 * w + px2];
-
-        if p1 < p2 {
-            desc[bit_idx / 32] |= 1 << (bit_idx % 32);
+        if img.pixels[py1 * w + px1] < img.pixels[py2 * w + px2] {
+            desc[bit_idx >> 5] |= 1 << (bit_idx & 31);
         }
     }
     desc

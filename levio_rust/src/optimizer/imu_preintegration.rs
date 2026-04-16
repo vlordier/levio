@@ -245,36 +245,35 @@ impl ImuPreintegrator {
         );
 
         // Update bias Jacobians (first-order linearisation).
-        let sk_acc = skew(acc);
+        let sk_acc   = skew(acc);
+        let sk_omega = skew(omega); // hoisted — constant for this integration step
         let dt_sq_half = 0.5 * dt * dt;
 
         // J_v_ba += -R_prev * dt
         // J_p_ba += -R_prev * dt^2/2
         // J_v_bg += -R_prev * [acc]× * J_r_bg * dt   (simplified: ≈ -R * sk_acc * dt)
         // J_p_bg += J_v_bg * dt
-        // J_r_bg += -R_prev * [ω]× * dt  (= dR * [-ω]×_normalised * dt)
+        // J_r_bg += dR * (-[omega]× * dt)
         for row in 0..3 {
+            // r_row is constant across the inner col loop — hoist it.
+            let r_row = [r_prev[row * 3], r_prev[row * 3 + 1], r_prev[row * 3 + 2]];
+            let d_row = [d_rot[row * 3], d_rot[row * 3 + 1], d_rot[row * 3 + 2]];
+
             for col in 0..3 {
-                let r_row = [r_prev[row * 3], r_prev[row * 3 + 1], r_prev[row * 3 + 2]];
-                // -R * e_col * dt
-                let neg_r_col_dt = -r_row[col] * dt;
-                self.factor.j_v_ba[row * 3 + col] += neg_r_col_dt;
+                self.factor.j_v_ba[row * 3 + col] += -r_row[col] * dt;
                 self.factor.j_p_ba[row * 3 + col] += -r_row[col] * dt_sq_half;
 
-                // J_v_bg contribution: -R * sk_acc * J_r_bg * dt
-                let mut jvbg_update = 0.0_f32;
-                for k in 0..3 {
-                    jvbg_update -= r_row[k] * sk_acc[k * 3 + col] * dt;
-                }
+                // J_v_bg contribution: -R * sk_acc[:,col] * dt
+                let jvbg_update = -(r_row[0] * sk_acc[col]
+                    + r_row[1] * sk_acc[3 + col]
+                    + r_row[2] * sk_acc[6 + col]) * dt;
                 self.factor.j_v_bg[row * 3 + col] += jvbg_update;
                 self.factor.j_p_bg[row * 3 + col] += self.factor.j_v_bg[row * 3 + col] * dt;
 
-                // J_r_bg: dR * (-[omega]× * dt) simplified
-                let sk_omega = skew(omega);
-                let mut jrbg_update = 0.0_f32;
-                for k in 0..3 {
-                    jrbg_update -= d_rot[row * 3 + k] * sk_omega[k * 3 + col] * dt;
-                }
+                // J_r_bg: dR * (-sk_omega[:,col]) * dt
+                let jrbg_update = -(d_row[0] * sk_omega[col]
+                    + d_row[1] * sk_omega[3 + col]
+                    + d_row[2] * sk_omega[6 + col]) * dt;
                 self.factor.j_r_bg[row * 3 + col] += jrbg_update;
             }
         }
