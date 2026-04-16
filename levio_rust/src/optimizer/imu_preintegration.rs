@@ -13,6 +13,7 @@ use crate::types::{ImuBias, ImuMeasurement, Point3D};
 ///
 /// For `‖ω‖ < ε` the small-angle approximation `I + [ω]×` is used.
 #[must_use]
+#[inline]
 pub fn exp_so3(omega: [f32; 3]) -> [f32; 9] {
     let theta_sq = omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2];
     let theta = theta_sq.sqrt();
@@ -51,6 +52,7 @@ pub fn exp_so3(omega: [f32; 3]) -> [f32; 9] {
 
 /// Multiplies two 3×3 rotation matrices (row-major).
 #[must_use]
+#[inline]
 pub fn mat3_mul(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
     [
         a[0]*b[0] + a[1]*b[3] + a[2]*b[6],
@@ -67,6 +69,7 @@ pub fn mat3_mul(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
 
 /// Applies a 3×3 rotation matrix to a 3-vector.
 #[must_use]
+#[inline]
 pub fn mat3_vec(r: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
     [
         r[0] * v[0] + r[1] * v[1] + r[2] * v[2],
@@ -77,6 +80,7 @@ pub fn mat3_vec(r: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
 
 /// Computes the 3×3 skew-symmetric (cross-product) matrix of a vector.
 #[must_use]
+#[inline]
 #[rustfmt::skip]
 pub fn skew(v: [f32; 3]) -> [f32; 9] {
     [  0.0, -v[2],  v[1],
@@ -208,7 +212,7 @@ impl ImuPreintegrator {
         };
 
         let dt = meas.timestamp - prev.timestamp;
-        if dt <= 0.0 || dt > 1.0 {
+        if dt <= 0.0 || dt > config::IMU_MAX_DT {
             // Reject implausible intervals.
             self.prev_measurement = Some(meas);
             return;
@@ -232,13 +236,18 @@ impl ImuPreintegrator {
             0.5 * (prev.acc.z + meas.acc.z) - ba[2],
         ];
 
-        let omega_dt = [omega[0] * dt, omega[1] * dt, omega[2] * dt];
-        let d_rot = exp_so3(omega_dt);
+        // Half-angle rotation: exp(ω·dt/2).  Since exp(ω·t) is additive along the
+        // same axis, d_rot = exp(ω·dt) = half_rot² = mat3_mul(half_rot, half_rot).
+        // This replaces two exp_so3 calls (each costing sqrt+sin+cos) with one,
+        // at the cost of one extra mat3_mul (27 FMAs).
+        let half_dt = dt * 0.5;
+        let half_rot = exp_so3([omega[0] * half_dt, omega[1] * half_dt, omega[2] * half_dt]);
+        let d_rot = mat3_mul(&half_rot, &half_rot);
         let r_prev = self.factor.base.dr;
         let r_new = mat3_mul(&r_prev, &d_rot);
 
-        // Rotate acceleration to world frame using mid-point rotation.
-        let r_mid = mat3_mul(&r_prev, &exp_so3([omega_dt[0] * 0.5, omega_dt[1] * 0.5, omega_dt[2] * 0.5]));
+        // Mid-point rotation reuses the already-computed half_rot.
+        let r_mid = mat3_mul(&r_prev, &half_rot);
         let acc_world = mat3_vec(&r_mid, acc);
 
         // Update Δp, Δv.

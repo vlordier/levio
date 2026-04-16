@@ -134,7 +134,7 @@ fn epnp_solve(
     let mut v_dof = vec![0.0_f32; EPNP_DOF * EPNP_DOF];
     let mut d_dof = vec![0.0_f32; EPNP_DOF];
     let max_iter = EPNP_DOF * config::SVD_JACOBI_N_FACTOR;
-    let _ = svd::jacobi_eigen(&mut mtm_data, &mut v_dof, &mut d_dof, EPNP_DOF, max_iter, 1e-10);
+    let _ = svd::jacobi_eigen(&mut mtm_data, &mut v_dof, &mut d_dof, EPNP_DOF, max_iter, config::SVD_TOL_JACOBI);
 
     // Eigenvector for smallest eigenvalue = null vector.
     let min_idx = d_dof.iter()
@@ -198,7 +198,8 @@ fn compute_control_points(
     let mut cov_copy = cov;
     let mut vecs = [0.0_f32; 9];
     let mut vals = [0.0_f32; 3];
-    let _ = svd::jacobi_eigen(&mut cov_copy, &mut vecs, &mut vals, 3, 100, 1e-10);
+    let max_iter_cov = (config::SVD_MAX_ITER_JACOBI as usize).max(3 * config::SVD_JACOBI_N_FACTOR);
+    let _ = svd::jacobi_eigen(&mut cov_copy, &mut vecs, &mut vals, 3, max_iter_cov, config::SVD_TOL_JACOBI);
 
     // Sort descending.
     let mut idx = [0_usize, 1, 2];
@@ -391,7 +392,7 @@ pub fn ransac_epnp_from_matches(
         w3d.push(world_pts[wid as usize]);
         i2d.push(query.keypoints[qi]);
     }
-    ransac_epnp(&w3d, &i2d, k, config::EPNP_ITERS, 42)
+    ransac_epnp(&w3d, &i2d, k, config::EPNP_ITERS, config::EPNP_RNG_SEED)
 }
 
 // ── Small math helpers ────────────────────────────────────────────────────────

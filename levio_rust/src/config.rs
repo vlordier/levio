@@ -108,6 +108,8 @@ pub const ESSENTIAL_ITERS: u16 = 640;
 pub const EPNP_SAMPLE_SIZE: usize = 6;
 /// Number of point correspondences sampled per 8-point essential-matrix hypothesis.
 pub const ESSENTIAL_SAMPLE_SIZE: usize = 8;
+/// Default RNG seed for RANSAC-based estimators (deterministic across runs).
+pub const EPNP_RNG_SEED: u32 = 42;
 
 // ── Visual Odometry Thresholds ────────────────────────────────────────────────
 
@@ -169,6 +171,11 @@ pub const GRAVITY_INIT_X: f32 = 1.697_8;
 pub const GRAVITY_INIT_Y: f32 = 9.058_0;
 /// Initial gravity estimate in body frame, z-component (m/s²).
 pub const GRAVITY_INIT_Z: f32 = 3.362_4;
+
+// ── IMU Integration ───────────────────────────────────────────────────────────
+
+/// Maximum plausible inter-sample time interval (seconds); larger gaps are rejected.
+pub const IMU_MAX_DT: f32 = 1.0;
 
 // ── Numerical Tolerances ───────────────────────────────────────────────────────
 

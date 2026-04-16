@@ -8,6 +8,7 @@ use crate::error::LevioError;
 use crate::linalg::matrix::Matrix;
 use crate::linalg::svd;
 use crate::types::{CameraIntrinsics, Point2D, Point3D, Pose};
+use crate::config;
 
 /// Triangulates a single 3-D point from two normalised image correspondences.
 ///
@@ -25,25 +26,23 @@ pub fn triangulate_point(
     pose2: &Pose,
     k: &CameraIntrinsics,
 ) -> Result<Point3D, LevioError> {
-    let p1 = pose_to_projection(pose1);
-    let p2 = pose_to_projection(pose2);
-
     let u1 = (f32::from(pt1.x) - k.cx) / k.fx;
     let v1 = (f32::from(pt1.y) - k.cy) / k.fy;
     let u2 = (f32::from(pt2.x) - k.cx) / k.fx;
     let v2 = (f32::from(pt2.y) - k.cy) / k.fy;
 
     // Build 4×4 DLT matrix A x = 0.
-    // Row 0: u1 * P1[2,:] - P1[0,:]
+    // Row 0: u1 * P1[2,:] - P1[0,:]   where P[row, col] = pose[row*4 + col]
     // Row 1: v1 * P1[2,:] - P1[1,:]
     // Row 2: u2 * P2[2,:] - P2[0,:]
     // Row 3: v2 * P2[2,:] - P2[1,:]
+    // Direct pose indexing avoids two 3×4 Matrix heap allocations.
     let mut a_data = [0.0_f32; 16];
     for j in 0..4 {
-        a_data[j]      = u1 * p1.get_raw(2, j) - p1.get_raw(0, j);
-        a_data[4 + j]  = v1 * p1.get_raw(2, j) - p1.get_raw(1, j);
-        a_data[8 + j]  = u2 * p2.get_raw(2, j) - p2.get_raw(0, j);
-        a_data[12 + j] = v2 * p2.get_raw(2, j) - p2.get_raw(1, j);
+        a_data[j]      = u1 * pose1[8 + j] - pose1[j];
+        a_data[4 + j]  = v1 * pose1[8 + j] - pose1[4 + j];
+        a_data[8 + j]  = u2 * pose2[8 + j] - pose2[j];
+        a_data[12 + j] = v2 * pose2[8 + j] - pose2[4 + j];
     }
     let a = Matrix::from_slice(4, 4, &a_data)?;
 
@@ -56,7 +55,7 @@ pub fn triangulate_point(
     let z = v.get_raw(2, 3);
     let w = v.get_raw(3, 3);
 
-    if w.abs() < crate::config::NUMERICAL_ZERO_THRESHOLD {
+    if w.abs() < config::NUMERICAL_ZERO_THRESHOLD {
         return Err(LevioError::SingularMatrix);
     }
 
@@ -86,21 +85,6 @@ pub fn triangulate_batch(
         .zip(pts2.iter())
         .map(|(&p1, &p2)| triangulate_point(p1, p2, pose1, pose2, k))
         .collect()
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-/// Extracts the bare 3×4 `[R | t]` matrix from an SE(3) pose (no K applied).
-///
-/// The DLT constraint rows are formed with *normalised* image coordinates
-/// `u_n = (u_px - cx) / fx`, so the projection matrix must NOT include K.
-fn pose_to_projection(pose: &Pose) -> Matrix {
-    let rt_data = [
-        pose[0], pose[1], pose[2],  pose[3],
-        pose[4], pose[5], pose[6],  pose[7],
-        pose[8], pose[9], pose[10], pose[11],
-    ];
-    Matrix::from_slice(3, 4, &rt_data).expect("3×4 slice always valid")
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

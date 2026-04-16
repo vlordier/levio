@@ -265,11 +265,27 @@ impl Matrix {
         let m = self.nrows();
         let n = self.ncols();
         let mut data = vec![0.0_f32; n * n];
-        for i in 0..n {
-            for j in i..n {
-                let s: f32 = (0..m).map(|k| self.get_raw(k, i) * self.get_raw(k, j)).sum();
-                data[i * n + j] = s;
-                data[j * n + i] = s;
+        if self.transposed {
+            for i in 0..n {
+                for j in i..n {
+                    let s: f32 = (0..m).map(|k| self.get_raw(k, i) * self.get_raw(k, j)).sum();
+                    data[i * n + j] = s;
+                    data[j * n + i] = s;
+                }
+            }
+        } else {
+            // Fast path: logical layout matches physical (row-major), so direct
+            // slice indexing replaces two get_raw branches per inner iteration.
+            let nc = self.phys_cols; // == n when !transposed
+            for i in 0..n {
+                for j in i..n {
+                    let mut s = 0.0_f32;
+                    for k in 0..m {
+                        s += self.data[k * nc + i] * self.data[k * nc + j];
+                    }
+                    data[i * n + j] = s;
+                    data[j * n + i] = s;
+                }
             }
         }
         data
