@@ -4,6 +4,8 @@
 //! set, filtering by [`config::HAMMING_THRESHOLD`] and an optional
 //! spatial-flow constraint ([`config::MAX_FLOW`]).
 
+#[cfg(not(feature = "std"))]
+use alloc::{vec, vec::Vec};
 use crate::config;
 use crate::types::{FeatureMatch, OrbDescriptor, OrbFeatures, Point2D};
 
@@ -29,18 +31,26 @@ pub fn hamming_distance(a: &OrbDescriptor, b: &OrbDescriptor) -> u32 {
 
 // ── BfMatcher ────────────────────────────────────────────────────────────────
 
-/// Stateless brute-force matcher.
+/// Brute-force matcher.
 ///
 /// Matches every descriptor in `query` against every descriptor in `train`,
 /// returning only the best match per query descriptor (nearest-neighbour).
+///
+/// Scratch buffers (`forward_scratch`, `reverse_scratch`) are allocated on
+/// first use and reused on subsequent calls — zero allocs on the warm path.
 #[derive(Debug, Clone, Default)]
-pub struct BfMatcher;
+pub struct BfMatcher {
+    /// Scratch buffer for forward-pass matches (reused by `match_cross_check_into`).
+    forward_scratch: Vec<FeatureMatch>,
+    /// Scratch buffer for reverse lookup (reused by `match_cross_check_into`).
+    reverse_scratch: Vec<Option<u16>>,
+}
 
 impl BfMatcher {
-    /// Creates a new [`BfMatcher`].
+    /// Creates a new [`BfMatcher`] with empty scratch buffers.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Matches `query` features against `train` features, appending results into `out`.
@@ -112,25 +122,53 @@ impl BfMatcher {
 
     /// Cross-checks matches: keeps only pairs where `query→train` and
     /// `train→query` are each other's nearest neighbour.
+    ///
+    /// Writes results into `out`. Reuses `self.forward_scratch` and
+    /// `self.reverse_scratch` — zero allocs on the warm path.
+    pub fn match_cross_check_into(
+        &mut self,
+        query: &OrbFeatures,
+        train: &OrbFeatures,
+        out: &mut Vec<FeatureMatch>,
+    ) {
+        // Temporarily take forward_scratch out of self to satisfy the borrow checker:
+        // match_features_into needs &self while also writing into &mut fwd.
+        let mut fwd = core::mem::take(&mut self.forward_scratch);
+        fwd.clear();
+        self.match_features_into(query, train, Some(config::MAX_FLOW), &mut fwd);
+
+        // Grow reverse scratch if needed, then reset to None.
+        let nt = train.descriptors.len();
+        if self.reverse_scratch.len() < nt {
+            self.reverse_scratch.resize(nt, None);
+        }
+        for s in &mut self.reverse_scratch[..nt] { *s = None; }
+        for m in &fwd {
+            self.reverse_scratch[usize::from(m.feat_idx1)] = Some(m.feat_idx0);
+        }
+
+        out.clear();
+        for m in &fwd {
+            if self.reverse_scratch[usize::from(m.feat_idx1)] == Some(m.feat_idx0) {
+                out.push(*m);
+            }
+        }
+
+        self.forward_scratch = fwd; // return scratch buffer
+    }
+
+    /// Cross-checks matches, returning a fresh `Vec`.
+    ///
+    /// Convenience wrapper around [`BfMatcher::match_cross_check_into`].
     #[must_use]
     pub fn match_cross_check(
-        &self,
+        &mut self,
         query: &OrbFeatures,
         train: &OrbFeatures,
     ) -> Vec<FeatureMatch> {
-        let forward = self.match_features(query, train, Some(config::MAX_FLOW));
-
-        // Build reverse lookup: train_idx → best query_idx.
-        let mut reverse: Vec<Option<u16>> = vec![None; train.descriptors.len()];
-        for m in &forward {
-            let t = usize::from(m.feat_idx1);
-            reverse[t] = Some(m.feat_idx0);
-        }
-
-        forward
-            .into_iter()
-            .filter(|m| reverse[usize::from(m.feat_idx1)] == Some(m.feat_idx0))
-            .collect()
+        let mut out = Vec::new();
+        self.match_cross_check_into(query, train, &mut out);
+        out
     }
 }
 
@@ -139,15 +177,7 @@ impl BfMatcher {
 impl super::DescriptorMatcher for BfMatcher {
     type Features = OrbFeatures;
 
-    #[inline]
-    fn match_features(
-        &self,
-        query: &OrbFeatures,
-        train: &OrbFeatures,
-        max_flow: Option<u16>,
-    ) -> Vec<FeatureMatch> {
-        BfMatcher::match_features(self, query, train, max_flow)
-    }
+    // `match_features` is provided by the trait default (calls `match_features_into`).
 
     #[inline]
     fn match_features_into(
@@ -242,7 +272,7 @@ mod tests {
         // Two identical pairs – cross-check should retain both.
         let q = make_features(&[(10, 10), (20, 20)], &[d0, d1]);
         let t = make_features(&[(11, 11), (21, 21)], &[d0, d1]);
-        let matcher = BfMatcher::new();
+        let mut matcher = BfMatcher::new();
         let matches = matcher.match_cross_check(&q, &t);
         assert_eq!(matches.len(), 2);
     }

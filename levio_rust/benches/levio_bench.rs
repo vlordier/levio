@@ -12,8 +12,9 @@ use levio::{
         solver::solve_linear_gaussian,
         svd,
     },
-    optimizer::imu_preintegration::{exp_so3, ImuPreintegrator},
-    types::{ImageData, ImuBias, ImuMeasurement, Point3D},
+    optimizer::imu_preintegration::{exp_so3, mat3_mul, mat3_transpose, mat3_vec, skew, ImuPreintegrator},
+    types::{CameraIntrinsics, ImageData, ImuBias, ImuMeasurement, Point2D, Point3D},
+    visual_odometry::triangulation::triangulate_point,
 };
 
 // ── Matrix benchmarks ─────────────────────────────────────────────────────────
@@ -111,7 +112,7 @@ fn bench_orb_detect(c: &mut Criterion) {
         })
         .collect();
     let img = ImageData::new(w, h, pixels).unwrap();
-    let det = OrbDetector::new(w);
+    let mut det = OrbDetector::new(w, h);
 
     c.bench_function("features/orb_detect", |b| {
         b.iter(|| black_box(det.detect(black_box(&img)).unwrap()));
@@ -148,8 +149,80 @@ fn bench_imu_preintegration(c: &mut Criterion) {
 }
 
 fn bench_exp_so3(c: &mut Criterion) {
-    c.bench_function("optimizer/exp_so3", |b| {
+    let mut g = c.benchmark_group("optimizer/so3");
+
+    // Normal path (θ > threshold)
+    g.bench_function("exp_so3_normal", |b| {
         b.iter(|| black_box(exp_so3(black_box([0.1_f32, 0.2, 0.3]))));
+    });
+
+    // Small-angle path (θ < 1e-12)
+    g.bench_function("exp_so3_small_angle", |b| {
+        b.iter(|| black_box(exp_so3(black_box([1e-14_f32, 0.0, 0.0]))));
+    });
+
+    // Near-π (stress the cos/sin near singularity)
+    g.bench_function("exp_so3_near_pi", |b| {
+        let pi: f32 = core::f32::consts::PI;
+        b.iter(|| black_box(exp_so3(black_box([pi - 1e-4, 0.0_f32, 0.0]))));
+    });
+
+    g.bench_function("skew", |b| {
+        b.iter(|| black_box(skew(black_box([0.1_f32, 0.2, 0.3]))));
+    });
+
+    g.bench_function("mat3_mul", |b| {
+        let a = black_box([1.0_f32,2.0,3.0, 4.0,5.0,6.0, 7.0,8.0,9.0]);
+        let bb = black_box([9.0_f32,8.0,7.0, 6.0,5.0,4.0, 3.0,2.0,1.0]);
+        b.iter(|| black_box(mat3_mul(black_box(&a), black_box(&bb))));
+    });
+
+    g.bench_function("mat3_vec", |b| {
+        let r = exp_so3([0.1_f32, 0.2, 0.3]);
+        let v = [1.0_f32, -0.5, 0.75];
+        b.iter(|| black_box(mat3_vec(black_box(&r), black_box(v))));
+    });
+
+    g.bench_function("mat3_transpose", |b| {
+        let r = exp_so3([0.1_f32, 0.2, 0.3]);
+        b.iter(|| black_box(mat3_transpose(black_box(&r))));
+    });
+
+    g.finish();
+}
+
+fn bench_triangulate(c: &mut Criterion) {
+    let k = CameraIntrinsics { fx: 200.0, fy: 200.0, cx: 80.0, cy: 60.0 };
+    let pose1 = levio::types::identity_pose();
+    let pose2: levio::types::Pose = [
+        1.0, 0.0, 0.0, -1.0,
+        0.0, 1.0, 0.0,  0.0,
+        0.0, 0.0, 1.0,  0.0,
+        0.0, 0.0, 0.0,  1.0,
+    ];
+
+    // Project a known 3-D point to get realistic pixel coordinates.
+    let world = Point3D::new(0.5, 0.2, 5.0);
+    let project = |pose: &levio::types::Pose| {
+        let x = pose[0]*world.x + pose[1]*world.y + pose[2]*world.z + pose[3];
+        let y = pose[4]*world.x + pose[5]*world.y + pose[6]*world.z + pose[7];
+        let z = pose[8]*world.x + pose[9]*world.y + pose[10]*world.z + pose[11];
+        Point2D::new((k.fx * x / z + k.cx).round() as u16,
+                     (k.fy * y / z + k.cy).round() as u16)
+    };
+    let pt1 = project(&pose1);
+    let pt2 = project(&pose2);
+
+    c.bench_function("visual_odometry/triangulate_point", |b| {
+        b.iter(|| {
+            black_box(triangulate_point(
+                black_box(pt1),
+                black_box(pt2),
+                black_box(&pose1),
+                black_box(&pose2),
+                black_box(&k),
+            ))
+        });
     });
 }
 
@@ -197,5 +270,6 @@ criterion_group!(
     bench_imu_preintegration,
     bench_exp_so3,
     bench_bf_matcher,
+    bench_triangulate,
 );
 criterion_main!(benches);

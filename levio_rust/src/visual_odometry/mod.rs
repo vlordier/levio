@@ -7,6 +7,8 @@ pub mod triangulation;
 
 // ── Xorshift32 PRNG (shared by RANSAC-based estimators) ──────────────────────
 
+#[derive(Clone, Copy)]
+#[repr(C)]
 pub(crate) struct SimpleRng(u32);
 
 impl SimpleRng {

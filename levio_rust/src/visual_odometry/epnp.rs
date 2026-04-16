@@ -4,6 +4,10 @@
 //! the same structure as the C GAP9 port.  Supports single-core execution;
 //! the multi-core path from `orb_gap.c` is left for future work.
 
+#[cfg(not(feature = "std"))]
+use alloc::{format, vec, vec::Vec};
+#[cfg(not(feature = "std"))]
+use crate::math::FloatExt as _;
 use crate::config;
 use crate::error::LevioError;
 use crate::linalg::matrix::Matrix;
@@ -30,9 +34,41 @@ pub struct EpnpResult {
     pub inlier_mask: Vec<bool>,
 }
 
+/// Reusable scratch buffers for [`ransac_epnp`] and [`ransac_epnp_from_matches`].
+///
+/// Allocate once and reuse across frames. On the warm path, `ransac_epnp`
+/// incurs only one small heap allocation (copying `best_mask` to the result).
+/// `ransac_epnp_from_matches` is fully zero-alloc on warm frames.
+#[derive(Debug, Clone, Default)]
+pub struct EpnpScratch {
+    /// Candidate index pool for Fisher-Yates shuffle.
+    pool: Vec<usize>,
+    /// Per-point inlier mask for the current hypothesis.
+    mask: Vec<bool>,
+    /// Accumulator for the best inlier mask seen so far.
+    best_mask: Vec<bool>,
+    /// Filtered 3-D world points for the current frame (used by `ransac_epnp_from_matches`).
+    w3d: Vec<Point3D>,
+    /// Filtered 2-D image points for the current frame (used by `ransac_epnp_from_matches`).
+    i2d: Vec<Point2D>,
+}
+
+impl EpnpScratch {
+    /// Creates a new empty scratch.
+    #[must_use]
+    pub fn new() -> Self { Self::default() }
+
+    fn ensure_n(&mut self, n: usize) {
+        if self.pool.len()      < n { self.pool.resize(n, 0);      }
+        if self.mask.len()      < n { self.mask.resize(n, false);   }
+        if self.best_mask.len() < n { self.best_mask.resize(n, false); }
+    }
+}
+
 /// Estimates camera pose from 3-D/2-D correspondences using RANSAC + EPnP.
 ///
 /// `world_pts[i]` corresponds to the pixel `image_pts[i]`.
+/// `scratch` holds pre-allocated buffers reused across frames (zero allocs on warm path).
 ///
 /// # Errors
 ///
@@ -44,6 +80,7 @@ pub fn ransac_epnp(
     k: &CameraIntrinsics,
     iters: u16,
     rng_seed: u32,
+    scratch: &mut EpnpScratch,
 ) -> Result<EpnpResult, LevioError> {
     let n = world_pts.len();
     if n < config::EPNP_SAMPLE_SIZE {
@@ -59,13 +96,15 @@ pub fn ransac_epnp(
     let mut rng = SimpleRng::new(rng_seed);
     let thresh_sq = config::EPNP_INLIER_THRESHOLD_SQ;
 
-    // Pre-allocate all per-iteration buffers once to avoid heap churn in the
-    // hot RANSAC loop (64 iters × 3 Vecs = 192+ allocations eliminated).
-    let mut pool: Vec<usize> = (0..n).collect();
-    let mut s_world = Vec::with_capacity(config::EPNP_SAMPLE_SIZE);
-    let mut s_img   = Vec::with_capacity(config::EPNP_SAMPLE_SIZE);
-    let mut mask      = vec![false; n];
-    let mut best_mask = vec![false; n];
+    // Grow scratch buffers lazily; zero per-frame allocs on the warm path.
+    scratch.ensure_n(n);
+    let pool      = &mut scratch.pool[..n];
+    let mask      = &mut scratch.mask[..n];
+    let best_mask = &mut scratch.best_mask[..n];
+
+    // s_world / s_img are stack arrays (EPNP_SAMPLE_SIZE=6 elements, Copy types).
+    let mut s_world = [Point3D::default(); config::EPNP_SAMPLE_SIZE];
+    let mut s_img   = [Point2D::default(); config::EPNP_SAMPLE_SIZE];
     let mut best_pose = crate::types::identity_pose();
     let mut best_err  = f32::MAX;
     let mut best_inliers = 0_usize;
@@ -80,10 +119,10 @@ pub fn ransac_epnp(
             pool.swap(slot, idx);
         }
 
-        s_world.clear();
-        s_world.extend(pool[..config::EPNP_SAMPLE_SIZE].iter().map(|&i| world_pts[i]));
-        s_img.clear();
-        s_img.extend(pool[..config::EPNP_SAMPLE_SIZE].iter().map(|&i| image_pts[i]));
+        for (slot, &idx) in pool[..config::EPNP_SAMPLE_SIZE].iter().enumerate() {
+            s_world[slot] = world_pts[idx];
+            s_img[slot]   = image_pts[idx];
+        }
 
         let pose = match epnp_solve(&s_world, &s_img, k) {
             Ok(p) => p,
@@ -99,8 +138,8 @@ pub fn ransac_epnp(
         if !found_any || inliers > best_inliers {
             best_inliers = inliers;
             best_pose    = pose;
-            best_err     = mean_reprojection_error(world_pts, image_pts, &pose, k, &mask);
-            best_mask.copy_from_slice(&mask);
+            best_err     = mean_reprojection_error(world_pts, image_pts, &pose, k, mask);
+            best_mask.copy_from_slice(mask);
             found_any = true;
         }
     }
@@ -119,11 +158,12 @@ pub fn ransac_epnp(
         });
     }
 
+    // Copy the best inlier mask to an owned Vec for the caller (1 alloc/frame).
     Ok(EpnpResult {
         pose: best_pose,
         reprojection_error: best_err,
         inlier_count: best_inliers,
-        inlier_mask: best_mask,
+        inlier_mask: best_mask.to_vec(),
     })
 }
 
@@ -148,37 +188,52 @@ fn epnp_solve(
     let (centroid, ctrl) = compute_control_points(world_pts);
 
     // ── Step 2: Barycentric coordinates ─────────────────────────────────────
-
-    let alphas = compute_barycentrics(world_pts, &centroid, &ctrl)?;
+    // Stack array: EPNP_SAMPLE_SIZE=6 points × EPNP_CTRL_PTS=4 weights.
+    let mut alphas = [[0.0_f32; EPNP_CTRL_PTS]; config::EPNP_SAMPLE_SIZE];
+    compute_barycentrics(world_pts, &centroid, &ctrl, &mut alphas[..n])?;
 
     // ── Step 3: Build 2n×12 DLT matrix M ────────────────────────────────────
-
-    let m = build_m_matrix(image_pts, &alphas, k, n)?;
+    // Stack array: 2 * EPNP_SAMPLE_SIZE * EPNP_DOF = 2*6*12 = 144 f32s (576 bytes).
+    let mut m_data = [0.0_f32; 2 * config::EPNP_SAMPLE_SIZE * EPNP_DOF];
+    build_m_matrix(image_pts, &alphas[..n], k, n, &mut m_data[..2 * n * EPNP_DOF]);
 
     // ── Step 4: Null space of MᵀM ────────────────────────────────────────────
-
-    let mut mtm_data = m.ata_data(); // AᵀA in one pass, no transpose allocation
-    let mut v_dof = vec![0.0_f32; EPNP_DOF * EPNP_DOF];
-    let mut d_dof = vec![0.0_f32; EPNP_DOF];
+    // Compute MᵀM directly from the stack m_data slice — no Matrix allocation.
+    // Eliminates 2 heap allocs per epnp_solve call (× 64 RANSAC iters = 128/frame).
+    let mut mtm_data = [0.0_f32; EPNP_DOF * EPNP_DOF];
+    let m_rows = 2 * n;
+    for i in 0..EPNP_DOF {
+        for j in i..EPNP_DOF {
+            let mut s = 0.0_f32;
+            for r in 0..m_rows {
+                s += m_data[r * EPNP_DOF + i] * m_data[r * EPNP_DOF + j];
+            }
+            mtm_data[i * EPNP_DOF + j] = s;
+            mtm_data[j * EPNP_DOF + i] = s;
+        }
+    }
+    // Stack arrays: EPNP_DOF=12, so 144 and 12 f32s (576 + 48 = 624 bytes on stack).
+    let mut v_dof = [0.0_f32; EPNP_DOF * EPNP_DOF];
+    let mut d_dof = [0.0_f32; EPNP_DOF];
     let max_iter = EPNP_DOF * config::SVD_JACOBI_N_FACTOR;
     let _ = svd::jacobi_eigen(&mut mtm_data, &mut v_dof, &mut d_dof, EPNP_DOF, max_iter, config::SVD_TOL_JACOBI);
 
     // Eigenvector for smallest eigenvalue = null vector.
     let min_idx = d_dof.iter()
         .enumerate()
-        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(core::cmp::Ordering::Equal))
         .map_or(EPNP_DOF - 1, |(i, _)| i);
 
     // Camera control points: [x,y,z] for each of EPNP_CTRL_PTS control points.
-    let mut c_cam = [[0.0_f32; 3]; EPNP_CTRL_PTS];
+    let mut c_cam = [[0.0_f32; config::LANDMARK_DOF]; EPNP_CTRL_PTS];
     for j in 0..EPNP_CTRL_PTS {
-        for coord in 0..3 {
-            c_cam[j][coord] = v_dof[(j * 3 + coord) * EPNP_DOF + min_idx];
+        for coord in 0..config::LANDMARK_DOF {
+            c_cam[j][coord] = v_dof[(j * config::LANDMARK_DOF + coord) * EPNP_DOF + min_idx];
         }
     }
 
     // Ensure positive depth (points in front of camera).
-    let depth_sum: f32 = world_pts.iter().zip(alphas.iter()).map(|(_, alpha)| {
+    let depth_sum: f32 = world_pts.iter().zip(alphas[..n].iter()).map(|(_, alpha)| {
         (0..EPNP_CTRL_PTS).map(|j| alpha[j] * c_cam[j][2]).sum::<f32>()
     }).sum();
     if depth_sum < 0.0 {
@@ -230,7 +285,7 @@ fn compute_control_points(
 
     // Sort descending.
     let mut idx = [0_usize, 1, 2];
-    idx.sort_unstable_by(|&a, &b| vals[b].partial_cmp(&vals[a]).unwrap_or(std::cmp::Ordering::Equal));
+    idx.sort_unstable_by(|&a, &b| vals[b].partial_cmp(&vals[a]).unwrap_or(core::cmp::Ordering::Equal));
 
     let mut ctrl = [[0.0_f32; 3]; 3];
     for (i, &k) in idx.iter().enumerate() {
@@ -245,11 +300,18 @@ fn compute_control_points(
     (centroid, ctrl)
 }
 
+/// Computes barycentric weights for each world point relative to the 4 control points.
+///
+/// Writes results into the caller-supplied `alphas` slice (length must equal `pts.len()`).
+/// Write-into pattern avoids a `Vec` allocation on every RANSAC iteration.
+#[inline]
 fn compute_barycentrics(
     pts: &[Point3D],
     centroid: &[f32; 3],
     ctrl: &[[f32; 3]; 3],
-) -> Result<Vec<[f32; 4]>, LevioError> {
+    alphas: &mut [[f32; EPNP_CTRL_PTS]],
+) -> Result<(), LevioError> {
+    debug_assert_eq!(alphas.len(), pts.len());
     // Matrix of control axes (3×3): columns are ctrl[0], ctrl[1], ctrl[2].
     // Invert once and apply to every point RHS, saving n-1 Gaussian eliminations.
     let dc = [
@@ -259,43 +321,48 @@ fn compute_barycentrics(
     ];
     let dc_inv = mat3_inv_arr(&dc).ok_or(LevioError::SingularMatrix)?;
 
-    let mut alphas = Vec::with_capacity(pts.len());
-    for p in pts {
+    for (p, out) in pts.iter().zip(alphas.iter_mut()) {
         let rhs = [p.x - centroid[0], p.y - centroid[1], p.z - centroid[2]];
-        // alpha_inner = dc_inv * rhs  (9 muls + 6 adds, no allocation)
         let a = [
             dc_inv[0]*rhs[0] + dc_inv[1]*rhs[1] + dc_inv[2]*rhs[2],
             dc_inv[3]*rhs[0] + dc_inv[4]*rhs[1] + dc_inv[5]*rhs[2],
             dc_inv[6]*rhs[0] + dc_inv[7]*rhs[1] + dc_inv[8]*rhs[2],
         ];
-        alphas.push([1.0 - a[0] - a[1] - a[2], a[0], a[1], a[2]]);
+        *out = [1.0 - a[0] - a[1] - a[2], a[0], a[1], a[2]];
     }
-    Ok(alphas)
+    Ok(())
 }
 
+/// Fills the caller-supplied `m_data` slice with the 2n×EPNP_DOF DLT matrix.
+///
+/// Write-into pattern: caller provides `m_data` (length `2*n*EPNP_DOF`) as a
+/// pre-allocated stack or heap buffer, eliminating one `Vec` per RANSAC iteration.
+// Each row has EPNP_DOF=12 entries; the j×LANDMARK_DOF loop covers all 12 per row
+// (4 control points × 3 coords = 12), so no zero-fill is needed.
+#[inline]
 fn build_m_matrix(
     image_pts: &[Point2D],
-    alphas: &[[f32; 4]],
+    alphas: &[[f32; EPNP_CTRL_PTS]],
     k: &CameraIntrinsics,
     n: usize,
-) -> Result<Matrix, LevioError> {
-    let mut m_data = vec![0.0_f32; 2 * n * EPNP_DOF];
+    m_data: &mut [f32],
+) {
+    debug_assert_eq!(m_data.len(), 2 * n * EPNP_DOF);
     for i in 0..n {
         let uc = (f32::from(image_pts[i].x) - k.cx) / k.fx;
         let vc = (f32::from(image_pts[i].y) - k.cy) / k.fy;
         for j in 0..EPNP_CTRL_PTS {
             let a = alphas[i][j];
-            // Row 2i:   [α, 0, -α*uc] per control point
-            m_data[(2 * i) * EPNP_DOF + j * 3]     =  a;
-            m_data[(2 * i) * EPNP_DOF + j * 3 + 1] =  0.0;
-            m_data[(2 * i) * EPNP_DOF + j * 3 + 2] = -a * uc;
+            // Row 2i:   [α, 0, -α*uc] per control point (3 = LANDMARK_DOF coords)
+            m_data[(2 * i) * EPNP_DOF + j * config::LANDMARK_DOF]     =  a;
+            m_data[(2 * i) * EPNP_DOF + j * config::LANDMARK_DOF + 1] =  0.0;
+            m_data[(2 * i) * EPNP_DOF + j * config::LANDMARK_DOF + 2] = -a * uc;
             // Row 2i+1: [0, α, -α*vc]
-            m_data[(2 * i + 1) * EPNP_DOF + j * 3]     =  0.0;
-            m_data[(2 * i + 1) * EPNP_DOF + j * 3 + 1] =  a;
-            m_data[(2 * i + 1) * EPNP_DOF + j * 3 + 2] = -a * vc;
+            m_data[(2 * i + 1) * EPNP_DOF + j * config::LANDMARK_DOF]     =  0.0;
+            m_data[(2 * i + 1) * EPNP_DOF + j * config::LANDMARK_DOF + 1] =  a;
+            m_data[(2 * i + 1) * EPNP_DOF + j * config::LANDMARK_DOF + 2] = -a * vc;
         }
     }
-    Matrix::from_slice(2 * n, EPNP_DOF, &m_data)
 }
 
 fn recover_pose_from_control_points(
@@ -307,7 +374,7 @@ fn recover_pose_from_control_points(
     // Build 3×3 systems: [ctrl_world[0]|ctrl_world[1]|ctrl_world[2]] * Rᵀ = [Δc_cam[0]|Δc_cam[1]|Δc_cam[2]]
     let mut a_data = [0.0_f32; 9];
     let mut b_data = [0.0_f32; 9];
-    for j in 0..3 {
+    for j in 0..(EPNP_CTRL_PTS - 1) {
         a_data[j]     = ctrl_world[j][0];
         a_data[3 + j] = ctrl_world[j][1];
         a_data[6 + j] = ctrl_world[j][2];
@@ -316,14 +383,22 @@ fn recover_pose_from_control_points(
         b_data[6 + j] = ctrl_cam[j + 1][2] - ctrl_cam[0][2];
     }
 
-    let a_mat = Matrix::from_slice(3, 3, &a_data)?;
-    let b_mat = Matrix::from_slice(3, 3, &b_data)?;
-
-    // R = B * A⁻¹  via SVD: R = U Vᵀ of H = B Aᵀ.
-    let at = a_mat.t();
-    let h = b_mat.matmul(&at)?;
+    // H = B Aᵀ computed inline — avoids two Matrix::from_slice allocations
+    // (a_mat + b_mat) × 64 RANSAC iterations = 128 allocs/frame eliminated.
+    // H[i][j] = Σ_k B[i][k] · A[j][k]  (since Aᵀ[k][j] = A[j][k])
+    let mut h_data = [0.0_f32; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut s = 0.0_f32;
+            for k in 0..3 {
+                s += b_data[i * 3 + k] * a_data[j * 3 + k];
+            }
+            h_data[i * 3 + j] = s;
+        }
+    }
+    let h = Matrix::from_slice(3, 3, &h_data)?;
     let (u, _, v) = svd::svd(&h)?;
-    let mut r = v.matmul(&u.t())?;
+    let mut r = v.matmul_at(&u)?;
 
     // Ensure proper rotation (det = +1).
     let det = r.determinant()?;
@@ -348,6 +423,7 @@ fn recover_pose_from_control_points(
 // ── Reprojection error helpers ────────────────────────────────────────────────
 
 /// Computes the squared reprojection error (pixels²) for a single point.
+#[inline]
 #[must_use]
 pub fn reprojection_error_sq(
     wp: &Point3D,
@@ -404,9 +480,11 @@ pub fn ransac_epnp_from_matches(
     world_pts: &[Point3D],
     world_ids: &[i16],
     k: &CameraIntrinsics,
+    scratch: &mut EpnpScratch,
 ) -> Result<EpnpResult, LevioError> {
-    let mut w3d = Vec::new();
-    let mut i2d = Vec::new();
+    // Populate scratch w3d/i2d — zero alloc on warm frames (Vecs retain capacity).
+    scratch.w3d.clear();
+    scratch.i2d.clear();
     for m in matches {
         let qi = usize::from(m.feat_idx0);
         if qi >= world_ids.len() {
@@ -416,10 +494,17 @@ pub fn ransac_epnp_from_matches(
         if wid < 0 || wid as usize >= world_pts.len() {
             continue;
         }
-        w3d.push(world_pts[wid as usize]);
-        i2d.push(query.keypoints[qi]);
+        scratch.w3d.push(world_pts[wid as usize]);
+        scratch.i2d.push(query.keypoints[qi]);
     }
-    ransac_epnp(&w3d, &i2d, k, config::EPNP_ITERS, config::EPNP_RNG_SEED)
+    // Take w3d/i2d out of scratch to avoid borrow conflict:
+    // ransac_epnp needs both &[Point3D]/&[Point2D] slices AND &mut EpnpScratch.
+    let w3d = core::mem::take(&mut scratch.w3d);
+    let i2d = core::mem::take(&mut scratch.i2d);
+    let result = ransac_epnp(&w3d, &i2d, k, config::EPNP_ITERS, config::EPNP_RNG_SEED, scratch);
+    scratch.w3d = w3d;
+    scratch.i2d = i2d;
+    result
 }
 
 // ── Small math helpers ────────────────────────────────────────────────────────
@@ -427,6 +512,7 @@ pub fn ransac_epnp_from_matches(
 /// Inverts a 3×3 row-major matrix using the cofactor formula.
 ///
 /// Returns `None` if the determinant is below [`crate::config::NUMERICAL_ZERO_THRESHOLD`].
+#[inline]
 fn mat3_inv_arr(m: &[f32; 9]) -> Option<[f32; 9]> {
     let det = m[0] * (m[4]*m[8] - m[5]*m[7])
             - m[1] * (m[3]*m[8] - m[5]*m[6])
@@ -464,11 +550,35 @@ mod tests {
     }
 
     #[test]
+    fn ransac_epnp_from_matches_skips_invalid_world_ids() {
+        use crate::types::{FeatureMatch, OrbFeatures};
+        let k = CameraIntrinsics::default();
+
+        // Two features; first has world_id=-1 (no match), second is out-of-range.
+        let mut feats = OrbFeatures::default();
+        feats.keypoints.push(Point2D::new(78, 62));
+        feats.keypoints.push(Point2D::new(80, 64));
+
+        let matches = [
+            FeatureMatch { feat_idx0: 0, feat_idx1: 0, score: 0 },
+            FeatureMatch { feat_idx0: 1, feat_idx1: 1, score: 0 },
+        ];
+        let world_pts = [Point3D::new(0.0, 0.0, 5.0)];
+        let world_ids: [i16; 2] = [-1, 10]; // both invalid
+
+        // Should return an error because no valid correspondences remain.
+        let mut scratch = EpnpScratch::new();
+        let result = ransac_epnp_from_matches(&feats, &matches, &world_pts, &world_ids, &k, &mut scratch);
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn ransac_rejects_insufficient_points() {
         let k = CameraIntrinsics::default();
         let pts3 = vec![Point3D::new(0.0, 0.0, 5.0); 3];
         let pts2 = vec![Point2D::new(78, 62); 3];
-        let result = ransac_epnp(&pts3, &pts2, &k, 10, 42);
+        let mut scratch = EpnpScratch::new();
+        let result = ransac_epnp(&pts3, &pts2, &k, 10, 42, &mut scratch);
         assert!(result.is_err());
     }
 }

@@ -1,3 +1,7 @@
 [toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy"]
+# GAP9 target: RV32IMFC (CV32E40P cores, hardware FPU, no atomics).
+# riscv32imafc-unknown-none-elf is the closest tier-2 Rust target.
+# Install: rustup target add riscv32imafc-unknown-none-elf
+targets = ["riscv32imafc-unknown-none-elf"]

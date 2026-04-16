@@ -3,6 +3,8 @@
 //! Used during the bootstrap phase when no 3-D map is available.
 //! Scale is recovered from IMU velocity as in the reference C implementation.
 
+#[cfg(not(feature = "std"))]
+use alloc::{vec, vec::Vec};
 use crate::config;
 use crate::error::LevioError;
 use crate::linalg::matrix::Matrix;
@@ -59,7 +61,8 @@ pub fn estimate_essential_ransac(
         .collect();
 
     let mut rng = SimpleRng::new(rng_seed);
-    let threshold_sq = (config::SAMPSON_PIXEL_THRESHOLD / k.fx).powi(2);
+    let thr = config::SAMPSON_PIXEL_THRESHOLD / k.fx;
+    let threshold_sq = thr * thr;
 
     // Pre-allocate all per-iteration buffers once to avoid heap churn in the
     // hot RANSAC loop (640 iters × 2 Vecs = 1280+ allocations eliminated).
@@ -138,12 +141,21 @@ fn eight_point(
         a_data[row * 9 + 7] = y1;
         a_data[row * 9 + 8] = 1.0;
     }
-    let a = Matrix::from_slice(8, 9, &a_data)?;
-
     // Null space of A: use AᵀA (9×9) since A is 8×9 (m < n, thin SVD unsupported).
-    // Eigenvectors of AᵀA are the right singular vectors of A; the smallest
-    // eigenvalue gives the null vector we need.
-    let ata = a.ata();
+    // Compute AᵀA inline from the stack a_data — eliminates two heap allocs
+    // (Matrix::from_slice for A and ata() for AᵀA) × 640 RANSAC iterations.
+    let mut ata_data = [0.0_f32; 9 * 9]; // 81 f32s = 324 bytes on stack
+    for i in 0..9 {
+        for j in i..9 {
+            let mut s = 0.0_f32;
+            for r in 0..8_usize {
+                s += a_data[r * 9 + i] * a_data[r * 9 + j];
+            }
+            ata_data[i * 9 + j] = s;
+            ata_data[j * 9 + i] = s;
+        }
+    }
+    let ata = Matrix::from_slice(9, 9, &ata_data)?;
     let (_, _, v) = svd::svd(&ata)?;
 
     // f = last column of V (smallest singular value); use a stack array to avoid allocation.
@@ -156,9 +168,10 @@ fn eight_point(
     s_f[2] = 0.0;
     let mut sigma = Matrix::zeros(3, 3);
     for i in 0..3 {
-        sigma.set(i, i, s_f[i]).expect("3×3 set always valid");
+        sigma.set_raw(i, i, s_f[i]);
     }
-    u_f.matmul(&sigma)?.matmul(&v_f.t())
+    // matmul_at avoids cloning v_f.data (× 640 RANSAC iterations per bootstrap).
+    u_f.matmul(&sigma)?.matmul_at(&v_f)
 }
 
 // ── R, t recovery from E ──────────────────────────────────────────────────────
@@ -177,8 +190,9 @@ fn recover_rt(
     let w = Matrix::from_slice(3, 3, &w_data)?;
 
     // Four candidate (R, t) combinations.
-    let r1 = u.matmul(&w)?.matmul(&v.t())?;
-    let r2 = u.matmul(&w.t())?.matmul(&v.t())?;
+    // matmul_at avoids three Vec clones per recover_rt call × 640 RANSAC iters.
+    let r1 = u.matmul(&w)?.matmul_at(&v)?;
+    let r2 = u.matmul_at(&w)?.matmul_at(&v)?;
     let t1 = [u.get_raw(0, 2), u.get_raw(1, 2), u.get_raw(2, 2)];
     let t2 = [-t1[0], -t1[1], -t1[2]];
 

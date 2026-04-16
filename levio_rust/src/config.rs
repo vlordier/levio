@@ -224,3 +224,23 @@ pub const ORB_DESCRIPTOR_WORDS: usize = 8;
 
 /// Maximum `n` for which `solve_linear_gaussian` uses a stack buffer instead of heap.
 pub const GAUSSIAN_STACK_SOLVE_N: usize = 16;
+
+// ── Optimizer State Dimensions ─────────────────────────────────────────────────
+
+/// Degrees of freedom per keyframe pose in the optimizer (3 translation + 3 rotation).
+///
+/// C equivalent: `POSE_DOF` used when sizing Jacobian blocks.
+pub const POSE_DOF: usize = 6;
+
+/// Degrees of freedom per 3-D landmark in the optimizer (x, y, z).
+///
+/// C equivalent: `LANDMARK_DOF` used when sizing Jacobian blocks.
+pub const LANDMARK_DOF: usize = 3;
+
+// ── SVD Stack Budget ───────────────────────────────────────────────────────────
+
+/// Maximum matrix dimension `n` for which the SVD sort step uses a stack buffer.
+///
+/// All matrices processed by the VIO pipeline are well under this limit.
+/// Exceeding it triggers a `debug_assert` panic in debug builds.
+pub const MAX_SVD_DIM: usize = 16;

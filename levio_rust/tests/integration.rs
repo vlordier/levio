@@ -179,7 +179,7 @@ fn imu_bias_correction_reduces_drift() {
 #[test]
 fn orb_detect_keypoint_descriptor_count_matches() {
     let img = synthetic_image(config::IMG_WIDTH, config::IMG_HEIGHT);
-    let det = OrbDetector::new(config::IMG_WIDTH);
+    let mut det = OrbDetector::new(config::IMG_WIDTH, config::IMG_HEIGHT);
     let feats = det.detect(&img).unwrap();
     assert_eq!(
         feats.keypoints.len(),
@@ -191,7 +191,7 @@ fn orb_detect_keypoint_descriptor_count_matches() {
 #[test]
 fn bf_matcher_finds_self_matches() {
     let img = synthetic_image(config::IMG_WIDTH, config::IMG_HEIGHT);
-    let det = OrbDetector::new(config::IMG_WIDTH);
+    let mut det = OrbDetector::new(config::IMG_WIDTH, config::IMG_HEIGHT);
     let feats = det.detect(&img).unwrap();
 
     if feats.is_empty() {

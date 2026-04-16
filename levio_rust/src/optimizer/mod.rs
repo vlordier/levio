@@ -15,15 +15,15 @@ use crate::types::ImuMeasurement;
 
 /// Static-dispatch interface for windowed pose-graph optimizers.
 ///
-/// Implementations must not allocate per-call state visible to the caller;
-/// any scratch buffers should be pre-allocated and reused across calls.
+/// `&mut self` allows implementations to reuse pre-allocated scratch buffers
+/// (e.g. QR solver working memory) across calls without exposing them to the caller.
 pub trait Optimizer {
     /// Runs one optimization pass on `graph`, returning the total weighted cost.
     ///
     /// # Errors
     ///
     /// Returns [`LevioError`] if the underlying linear sub-problem cannot be solved.
-    fn optimize(&self, graph: &mut PoseGraph) -> Result<f32, LevioError>;
+    fn optimize(&mut self, graph: &mut PoseGraph) -> Result<f32, LevioError>;
 }
 
 /// Static-dispatch interface for IMU preintegrators.

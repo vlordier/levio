@@ -1,5 +1,9 @@
 //! Core geometric and sensor types used throughout the LEVIO pipeline.
 
+#[cfg(not(feature = "std"))]
+use alloc::vec::Vec;
+#[cfg(not(feature = "std"))]
+use crate::math::FloatExt as _;
 use crate::config;
 
 // ── 2-D / 3-D Geometry ────────────────────────────────────────────────────────
@@ -173,12 +177,59 @@ impl ImageData {
     }
 }
 
+// ── Vec3 / Point3D conversion tests ───────────────────────────────────────────
+
+#[cfg(test)]
+mod vec3_tests {
+    use super::*;
+
+    #[test]
+    fn point3d_into_vec3_roundtrip() {
+        let p = Point3D::new(1.0, -2.5, 0.75);
+        let v: Vec3 = p.into();
+        assert_eq!(v, [1.0_f32, -2.5, 0.75]);
+    }
+
+    #[test]
+    fn vec3_into_point3d_roundtrip() {
+        let v: Vec3 = [3.0, 0.0, -1.0];
+        let p: Point3D = v.into();
+        assert_eq!(p, Point3D::new(3.0, 0.0, -1.0));
+    }
+
+    #[test]
+    fn point3d_vec3_roundtrip() {
+        let p = Point3D::new(0.1, 0.2, 0.3);
+        let recovered: Point3D = Vec3::from(p).into();
+        assert_eq!(p, recovered);
+    }
+}
+
 // ── Rotation / Pose ───────────────────────────────────────────────────────────
 
 /// 3×3 row-major rotation matrix (`float[9]` in C).
 ///
 /// Stored as `[r00, r01, r02, r10, r11, r12, r20, r21, r22]`.
 pub type Mat3 = [f32; 9];
+
+/// 3-element `f32` vector (`float[3]` in C).
+///
+/// Used for translation vectors, 3-D coordinates, and bias estimates.
+pub type Vec3 = [f32; 3];
+
+impl From<Point3D> for Vec3 {
+    #[inline]
+    fn from(p: Point3D) -> Self {
+        [p.x, p.y, p.z]
+    }
+}
+
+impl From<Vec3> for Point3D {
+    #[inline]
+    fn from(v: Vec3) -> Self {
+        Point3D::new(v[0], v[1], v[2])
+    }
+}
 
 /// A 4×4 row-major SE(3) transformation matrix `[R | t; 0 0 0 1]`.
 pub type Pose = [f32; 16];

@@ -4,8 +4,10 @@
 //! to produce compact `(Δp, Δv, ΔR)` factors with first-order bias Jacobians.
 //! The formulation follows the C port and the LEVIO paper (Section III-D).
 
+#[cfg(not(feature = "std"))]
+use crate::math::FloatExt as _;
 use crate::config;
-use crate::types::{ImuBias, ImuMeasurement, Mat3, Point3D};
+use crate::types::{ImuBias, ImuMeasurement, Mat3, Point3D, Vec3};
 
 // ── SO(3) utilities ───────────────────────────────────────────────────────────
 
@@ -14,7 +16,7 @@ use crate::types::{ImuBias, ImuMeasurement, Mat3, Point3D};
 /// For `‖ω‖ < ε` the small-angle approximation `I + [ω]×` is used.
 #[must_use]
 #[inline]
-pub fn exp_so3(omega: [f32; 3]) -> Mat3 {
+pub fn exp_so3(omega: Vec3) -> Mat3 {
     let theta_sq = omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2];
     let theta = theta_sq.sqrt();
 
@@ -70,7 +72,7 @@ pub fn mat3_mul(a: &Mat3, b: &Mat3) -> Mat3 {
 /// Applies a 3×3 rotation matrix to a 3-vector.
 #[must_use]
 #[inline]
-pub fn mat3_vec(r: &Mat3, v: [f32; 3]) -> [f32; 3] {
+pub fn mat3_vec(r: &Mat3, v: Vec3) -> Vec3 {
     [
         r[0] * v[0] + r[1] * v[1] + r[2] * v[2],
         r[3] * v[0] + r[4] * v[1] + r[5] * v[2],
@@ -93,7 +95,7 @@ pub fn mat3_transpose(m: &Mat3) -> Mat3 {
 #[must_use]
 #[inline]
 #[rustfmt::skip]
-pub fn skew(v: [f32; 3]) -> Mat3 {
+pub fn skew(v: Vec3) -> Mat3 {
     [  0.0, -v[2],  v[1],
       v[2],   0.0, -v[0],
      -v[1],  v[0],   0.0 ]
@@ -102,7 +104,7 @@ pub fn skew(v: [f32; 3]) -> Mat3 {
 // ── Preintegration factor ─────────────────────────────────────────────────────
 
 /// A preintegrated IMU factor between two keyframes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct ImuFactor {
     /// Integrated time interval (s).
@@ -115,8 +117,20 @@ pub struct ImuFactor {
     pub dr: Mat3,
 }
 
+impl Default for ImuFactor {
+    /// Returns the identity factor: zero increments, identity rotation, zero time.
+    fn default() -> Self {
+        Self {
+            dt: 0.0,
+            dp: Point3D::default(),
+            dv: Point3D::default(),
+            dr: config::IDENTITY_MAT3,
+        }
+    }
+}
+
 /// Extended factor including first-order bias-correction Jacobians.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct ImuFactorWithBias {
     /// Core preintegrated factor.
@@ -133,17 +147,19 @@ pub struct ImuFactorWithBias {
     pub j_v_ba: Mat3,
 }
 
+impl Default for ImuFactorWithBias {
+    /// Returns the identity factor (delegates to [`ImuFactorWithBias::identity`]).
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
 impl ImuFactorWithBias {
     /// Returns a zero-initialised factor (identity rotation, zero increments).
     #[must_use]
     pub fn identity() -> Self {
         Self {
-            base: ImuFactor {
-                dt: 0.0,
-                dp: Point3D::default(),
-                dv: Point3D::default(),
-                dr: config::IDENTITY_MAT3,
-            },
+            base: ImuFactor::default(),
             j_r_bg: [0.0; 9],
             j_p_bg: [0.0; 9],
             j_p_ba: [0.0; 9],
@@ -202,7 +218,7 @@ impl ImuPreintegrator {
 
     /// Returns the accumulated factor and resets for the next keyframe interval.
     pub fn extract_and_reset(&mut self) -> ImuFactorWithBias {
-        let factor = self.factor.clone();
+        let factor = self.factor;
         self.reset();
         factor
     }
@@ -228,19 +244,19 @@ impl ImuPreintegrator {
             return;
         }
 
-        let bg = [self.bias.gyro.x, self.bias.gyro.y, self.bias.gyro.z];
-        let ba = [self.bias.acc.x, self.bias.acc.y, self.bias.acc.z];
+        let bg: Vec3 = [self.bias.gyro.x, self.bias.gyro.y, self.bias.gyro.z];
+        let ba: Vec3 = [self.bias.acc.x, self.bias.acc.y, self.bias.acc.z];
 
         // Trapezoidal midpoint for gyroscope (bias-corrected).
         // 0.5*(a+b) - bias ≡ 0.5*((a-bias)+(b-bias)) but with one fewer subtraction per axis.
-        let omega = [
+        let omega: Vec3 = [
             0.5 * (prev.gyro.x + meas.gyro.x) - bg[0],
             0.5 * (prev.gyro.y + meas.gyro.y) - bg[1],
             0.5 * (prev.gyro.z + meas.gyro.z) - bg[2],
         ];
 
         // Trapezoidal midpoint for accelerometer (bias-corrected).
-        let acc = [
+        let acc: Vec3 = [
             0.5 * (prev.acc.x + meas.acc.x) - ba[0],
             0.5 * (prev.acc.y + meas.acc.y) - ba[1],
             0.5 * (prev.acc.z + meas.acc.z) - ba[2],
@@ -402,6 +418,36 @@ mod tests {
     }
 
     #[test]
+    fn imu_factor_default_equals_identity_rotation() {
+        let f = ImuFactor::default();
+        for (a, b) in f.dr.iter().zip(config::IDENTITY_MAT3.iter()) {
+            assert_abs_diff_eq!(a, b, epsilon = 1e-7);
+        }
+        assert_abs_diff_eq!(f.dt, 0.0, epsilon = 1e-7);
+    }
+
+    #[test]
+    fn imu_factor_with_bias_default_equals_identity() {
+        let f = ImuFactorWithBias::default();
+        let g = ImuFactorWithBias::identity();
+        for (a, b) in f.base.dr.iter().zip(g.base.dr.iter()) {
+            assert_abs_diff_eq!(a, b, epsilon = 1e-7);
+        }
+        assert_eq!(f.j_r_bg, g.j_r_bg);
+    }
+
+    #[test]
+    fn vec3_type_used_in_exp_so3() {
+        use crate::types::Vec3;
+        // Compile-time check: exp_so3 accepts Vec3 = [f32; 3].
+        let omega: Vec3 = [0.0, 0.0, 0.0];
+        let r = exp_so3(omega);
+        for (a, b) in r.iter().zip(config::IDENTITY_MAT3.iter()) {
+            assert_abs_diff_eq!(a, b, epsilon = 1e-5);
+        }
+    }
+
+    #[test]
     fn preintegrator_trait_dispatch() {
         use super::super::Preintegrator;
 
@@ -416,6 +462,41 @@ mod tests {
             .collect();
         let factor = run(&mut integ, &measurements);
         assert_abs_diff_eq!(factor.base.dp.x, 0.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn nonzero_acc_bias_reduces_integrated_displacement() {
+        // With a +x bias equal to the acceleration, net acc should be zero → no displacement.
+        use crate::types::ImuBias;
+        let acc_bias = 2.0_f32;
+        let bias = ImuBias {
+            acc: Point3D::new(acc_bias, 0.0, 0.0),
+            gyro: Point3D::default(),
+        };
+        let mut integrator = ImuPreintegrator::new(bias);
+        let steps = 201_u32;
+        let measurements: Vec<ImuMeasurement> = (0..steps)
+            .map(|i| make_meas(i as f32 * 0.005, acc_bias, 0.0, 0.0, 0.0, 0.0, 0.0))
+            .collect();
+        integrator.process(&measurements);
+        let factor = integrator.extract_and_reset();
+        // Net acceleration = 2.0 - 2.0 = 0 → should stay near rest.
+        assert_abs_diff_eq!(factor.base.dp.x, 0.0, epsilon = 0.05);
+        assert_abs_diff_eq!(factor.base.dv.x, 0.0, epsilon = 0.05);
+    }
+
+    #[test]
+    fn preintegrator_reset_clears_accumulated_state() {
+        let mut integrator = ImuPreintegrator::new(ImuBias::default());
+        let measurements: Vec<ImuMeasurement> = (0..10)
+            .map(|i| make_meas(i as f32 * 0.005, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+            .collect();
+        integrator.process(&measurements);
+        integrator.reset();
+        // After reset, extracted factor should be identity.
+        let factor = integrator.extract_and_reset();
+        assert_abs_diff_eq!(factor.base.dt, 0.0, epsilon = 1e-7);
+        assert_abs_diff_eq!(factor.base.dp.x, 0.0, epsilon = 1e-7);
     }
 
     #[test]

@@ -12,7 +12,18 @@
 //!
 //! All public APIs return [`error::LevioError`] on failure. The crate is
 //! `#![forbid(unsafe_code)]` and compiled with `#![deny(clippy::all, clippy::pedantic)]`.
+//!
+//! # `no_std` support
+//!
+//! Disable the default `std` feature for bare-metal targets:
+//! ```text
+//! cargo build --target riscv32imafc-unknown-none-elf --no-default-features
+//! ```
+//! A global allocator must be provided by the firmware crate (e.g. backed by
+//! GAP9's 1.5 MB L2 SRAM).
 
+// Bare-metal no_std when the "std" feature is disabled.
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![deny(
     clippy::all,
@@ -52,6 +63,31 @@
     // Format string can use inline captures but older style is explicit.
     clippy::uninlined_format_args,
 )]
+
+// Heap allocation via the alloc crate on bare-metal targets.
+// On hosted builds (feature = "std") alloc is provided transitively by std.
+#[cfg(not(feature = "std"))]
+extern crate alloc;
+
+// Float intrinsics (sqrt, etc.) are in std on hosted builds.
+// On no_std bare-metal targets they must be provided by libm; this trait
+// re-exposes them under the same names so call sites are unchanged.
+#[cfg(not(feature = "std"))]
+pub(crate) mod math {
+    pub(crate) trait FloatExt {
+        fn sqrt(self) -> f32;
+        fn sin(self) -> f32;
+        fn cos(self) -> f32;
+    }
+    impl FloatExt for f32 {
+        #[inline(always)]
+        fn sqrt(self) -> f32 { libm::sqrtf(self) }
+        #[inline(always)]
+        fn sin(self) -> f32 { libm::sinf(self) }
+        #[inline(always)]
+        fn cos(self) -> f32 { libm::cosf(self) }
+    }
+}
 
 pub mod config;
 pub mod error;

@@ -3,6 +3,10 @@
 //! The SVD path is: compute `Aᵀ A`, diagonalise with Jacobi sweeps, sort
 //! singular values in descending order, then recover `U = A V Σ⁻¹`.
 
+#[cfg(not(feature = "std"))]
+use alloc::{format, string::String};
+#[cfg(not(feature = "std"))]
+use crate::math::FloatExt as _;
 use crate::error::LevioError;
 use crate::linalg::matrix::{normalize, Matrix};
 
@@ -112,55 +116,74 @@ pub fn jacobi_eigen(
 ///
 /// The returned values satisfy:
 /// - `u` is m × n (left singular vectors as columns).
-/// - `s` has n entries (singular values, descending).
+/// - `s[0..n]` holds the singular values in descending order; indices `n..MAX_SVD_DIM` are zero.
 /// - `v` is n × n (right singular vectors as columns).
+///
+/// The singular values are returned as a fixed-size `[f32; MAX_SVD_DIM]` array to avoid a
+/// heap allocation; only the first `n` entries (where `n = a.ncols()`) are meaningful.
+///
+/// All working buffers are stack-allocated — only the two output `Matrix` objects
+/// (`u` and `v`) require heap allocation per call.
 ///
 /// # Errors
 ///
 /// Propagates [`LevioError::ConvergenceFailed`] from [`jacobi_eigen`] if the
 /// covariance matrix `AᵀA` does not converge.  Also returns dimension errors
-/// if `a.nrows() < a.ncols()`.
-pub fn svd(a: &Matrix) -> Result<(Matrix, Vec<f32>, Matrix), LevioError> {
+/// if `a.nrows() < a.ncols()` or if dimensions exceed [`crate::config::MAX_SVD_DIM`].
+pub fn svd(a: &Matrix) -> Result<(Matrix, [f32; crate::config::MAX_SVD_DIM], Matrix), LevioError> {
     let m = a.nrows();
     let n = a.ncols();
 
     if m < n {
         return Err(LevioError::DimensionMismatch {
-            expected: "nrows >= ncols for thin SVD".to_string(),
+            expected: String::from("nrows >= ncols for thin SVD"),
             got: format!("{}×{}", m, n),
         });
     }
+    debug_assert!(
+        n <= crate::config::MAX_SVD_DIM && m <= crate::config::MAX_SVD_DIM,
+        "SVD dimension ({m}×{n}) exceeds MAX_SVD_DIM ({})",
+        crate::config::MAX_SVD_DIM
+    );
 
-    // B = Aᵀ A  (n × n symmetric, PSD)
-    let mut b_data = a.ata_data();
+    // All working buffers are stack-allocated (MAX_SVD_DIM² floats each ≈ 1 KB).
+    // Only the two output Matrix objects below require heap allocation.
 
-    let mut v_data = vec![0.0_f32; n * n];
-    let mut d = vec![0.0_f32; n];
+    // B = AᵀA (n×n) — written directly into a stack buffer, no Vec.
+    let mut b_data = [0.0_f32; crate::config::MAX_SVD_DIM * crate::config::MAX_SVD_DIM];
+    a.ata_into(&mut b_data[..n * n]);
 
-    // Use more iterations for large matrices.
+    let mut v_data = [0.0_f32; crate::config::MAX_SVD_DIM * crate::config::MAX_SVD_DIM];
+    let mut d = [0.0_f32; crate::config::MAX_SVD_DIM];
+
     let max_iter = (crate::config::SVD_MAX_ITER_JACOBI as usize)
         .max(n * crate::config::SVD_JACOBI_N_FACTOR);
     let tol = crate::config::SVD_TOL_JACOBI;
 
     // Allow non-convergence; we use the best-effort result.
-    let _ = jacobi_eigen(&mut b_data, &mut v_data, &mut d, n, max_iter, tol);
+    let _ = jacobi_eigen(&mut b_data[..n * n], &mut v_data[..n * n], &mut d[..n], n, max_iter, tol);
 
-    // Sort eigenvalues (and corresponding eigenvectors) in descending order.
-    let mut indexed: Vec<(usize, f32)> = d.iter().copied().enumerate().collect();
-    indexed.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Sort eigenvalues (and eigenvectors) in descending order.
+    let mut idx_buf = [(0_usize, 0.0_f32); crate::config::MAX_SVD_DIM];
+    for (i, &v) in d[..n].iter().enumerate() {
+        idx_buf[i] = (i, v);
+    }
+    let indexed = &mut idx_buf[..n];
+    indexed.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
 
-    let mut s = vec![0.0_f32; n];
-    let mut v_sorted = vec![0.0_f32; n * n];
+    let mut s = [0.0_f32; crate::config::MAX_SVD_DIM];
+    let mut v_sorted = [0.0_f32; crate::config::MAX_SVD_DIM * crate::config::MAX_SVD_DIM];
     for (new_i, &(old_i, d_val)) in indexed.iter().enumerate() {
         s[new_i] = d_val.max(0.0).sqrt();
         for r in 0..n {
             v_sorted[r * n + new_i] = v_data[r * n + old_i];
         }
     }
-    let v_mat = Matrix::from_slice(n, n, &v_sorted)?;
+    // 1st heap allocation: V matrix.
+    let v_mat = Matrix::from_slice(n, n, &v_sorted[..n * n])?;
 
-    // U[:,j] = A V[:,j] / s[j]  (for non-zero singular values)
-    let mut u_data = vec![0.0_f32; m * n];
+    // U[:,j] = A V[:,j] / s[j]  (for non-zero singular values).
+    let mut u_data = [0.0_f32; crate::config::MAX_SVD_DIM * crate::config::MAX_SVD_DIM];
     for j in 0..n {
         if s[j] > crate::config::NUMERICAL_ZERO_THRESHOLD {
             let inv_s = 1.0 / s[j];
@@ -172,39 +195,48 @@ pub fn svd(a: &Matrix) -> Result<(Matrix, Vec<f32>, Matrix), LevioError> {
                 u_data[i * n + j] = sum * inv_s;
             }
         } else {
-            // Near-zero singular value: column of U is arbitrary – set to unit vector.
-            // A proper implementation would orthonormalise; this is sufficient for VIO use.
-            u_data[j * n + j] = 1.0;
+            // Near-zero singular value: seed with unit vector; Gram-Schmidt will complete it.
+            if j < m { u_data[j * n + j] = 1.0; }
         }
     }
-    let u_mat = Matrix::from_slice(m, n, &u_data)?;
+    // 2nd heap allocation: U matrix.
+    // u_mat is constructed non-transposed, so orthonormalise_columns can operate on it
+    // directly without a further to_contiguous() clone.
+    let mut u_mat = Matrix::from_slice(m, n, &u_data[..m * n])?;
+    orthonormalise_columns(&mut u_mat, n);
 
-    // Orthonormalise U columns corresponding to near-zero singular values.
-    // (Gram-Schmidt pass over columns that were set arbitrarily above.)
-    let mut u_final = u_mat.to_contiguous();
-    orthonormalise_columns(&mut u_final, n);
-
-    Ok((u_final, s, v_mat))
+    Ok((u_mat, s, v_mat))
 }
 
 /// Gram-Schmidt orthonormalisation of the first `n_cols` columns of `m`
 /// that correspond to near-zero singular values (columns whose norm is < threshold).
+///
+/// Stack-allocated column buffer: all VIO matrices satisfy `nrows ≤ MAX_SVD_DIM`.
 fn orthonormalise_columns(m: &mut Matrix, n_cols: usize) {
     let rows = m.nrows();
+    debug_assert!(
+        rows <= crate::config::MAX_SVD_DIM,
+        "orthonormalise_columns: rows {rows} exceeds MAX_SVD_DIM"
+    );
     for j in 0..n_cols {
-        let col_norm_sq: f32 = (0..rows).map(|r| m.get_raw(r, j).powi(2)).sum();
+        let col_norm_sq: f32 = (0..rows).map(|r| { let v = m.get_raw(r, j); v * v }).sum();
         if col_norm_sq >= crate::config::VECTOR_ZERO_NORM_THRESHOLD {
             continue; // column is already non-trivial (computed from A*V/s)
         }
         // Project out contributions of previous columns.
-        let mut col: Vec<f32> = (0..rows).map(|r| m.get_raw(r, j)).collect();
+        // Stack buffer: no heap allocation per call.
+        let mut col_buf = [0.0_f32; crate::config::MAX_SVD_DIM];
+        let col = &mut col_buf[..rows];
+        for r in 0..rows {
+            col[r] = m.get_raw(r, j);
+        }
         for k in 0..j {
             let dot: f32 = (0..rows).map(|r| col[r] * m.get_raw(r, k)).sum();
             for r in 0..rows {
                 col[r] -= dot * m.get_raw(r, k);
             }
         }
-        normalize(&mut col);
+        normalize(col);
         for r in 0..rows {
             m.set_raw(r, j, col[r]);
         }
@@ -232,7 +264,7 @@ mod tests {
         // Reconstruct A = U * diag(s) * Vᵀ
         let mut sigma = Matrix::zeros(3, 3);
         for i in 0..3 {
-            sigma.set(i, i, s[i]).unwrap();
+            sigma.set_raw(i, i, s[i]);
         }
         let recon = u.matmul(&sigma).unwrap().matmul(&v.t()).unwrap();
         for i in 0..3 {

@@ -1,0 +1,28 @@
+# Ruff configuration for LEVIO cross-language test suite.
+# Run: python3 -m ruff check .
+
+line-length = 100
+
+[lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes (undefined names, unused imports, f-string issues)
+    "I",    # isort (import ordering)
+    "UP",   # pyupgrade (modernise syntax)
+    "B",    # flake8-bugbear (common bugs)
+    "C4",   # flake8-comprehensions
+    "SIM",  # flake8-simplify
+    "RUF",  # ruff-specific rules
+]
+ignore = [
+    # Mathematical convention: single-letter uppercase names (A, B, M, S, R …)
+    # are standard for matrices and vectors in scientific code.
+    "N803",   # argument name should be lowercase
+    "N806",   # variable in function should be lowercase
+    # Intentional Unicode math symbols in docstrings and comments (×, ᵀ, θ, …).
+    "RUF002",
+    "RUF003",
+    # zip() without strict=: test utilities always pair equal-length sequences.
+    "B905",
+]

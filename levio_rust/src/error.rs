@@ -1,5 +1,7 @@
 //! Error types for the LEVIO library.
 
+#[cfg(not(feature = "std"))]
+use alloc::string::String;
 use thiserror::Error;
 
 /// All errors that can arise within the LEVIO VIO pipeline.
@@ -86,4 +88,8 @@ pub enum LevioError {
         /// Bytes actually available.
         available: usize,
     },
+
+    /// A triangulated point has negative depth (behind one or both cameras).
+    #[error("triangulated point is behind the camera (negative depth)")]
+    NegativeDepth,
 }

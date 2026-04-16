@@ -10,8 +10,19 @@ repository = "https://github.com/ETH-PBL/LEVIO"
 [lib]
 name = "levio"
 
+[features]
+# "std" is on by default for hosted builds and tests.
+# Disable it for bare-metal cross-compilation:
+#   cargo build --target riscv32imafc-unknown-none-elf --no-default-features
+default = ["std"]
+std = []
+
 [dependencies]
-thiserror = "2"
+# default-features = false → thiserror uses core::error::Error (stable ≥ 1.81).
+thiserror = { version = "2", default-features = false }
+# Provides f32 math intrinsics (sqrt, etc.) for no_std targets.
+# On riscv32imafc these inline to single hardware FPU instructions (fsqrt.s, etc.).
+libm = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

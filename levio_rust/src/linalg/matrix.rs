@@ -2,7 +2,11 @@
 
 use crate::config;
 use crate::error::LevioError;
-use std::fmt;
+use core::fmt;
+#[cfg(not(feature = "std"))]
+use alloc::{format, vec, vec::Vec};
+#[cfg(not(feature = "std"))]
+use crate::math::FloatExt as _;
 
 /// A heap-allocated, row-major 2-D matrix of `f32` values.
 ///
@@ -39,6 +43,36 @@ impl Matrix {
             m.data[i * n + i] = 1.0;
         }
         m
+    }
+
+    /// Constructs a matrix by taking ownership of a `Vec<f32>` (zero-copy).
+    ///
+    /// The vec must have exactly `rows * cols` elements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LevioError::DimensionMismatch`] if `data.len() != rows * cols`.
+    pub(crate) fn from_vec(rows: usize, cols: usize, data: Vec<f32>) -> Result<Self, LevioError> {
+        let expected = rows * cols;
+        if data.len() != expected {
+            return Err(LevioError::DimensionMismatch {
+                expected: format!("{expected} elements ({rows}×{cols})"),
+                got: format!("{} elements", data.len()),
+            });
+        }
+        Ok(Self { phys_rows: rows, phys_cols: cols, transposed: false, data })
+    }
+
+    /// Consumes the matrix and returns the underlying data buffer.
+    ///
+    /// If the matrix is transposed the data is first materialised into a fresh
+    /// contiguous row-major layout.
+    pub(crate) fn into_data(self) -> Vec<f32> {
+        if self.transposed {
+            self.to_contiguous().data
+        } else {
+            self.data
+        }
     }
 
     /// Constructs a matrix from a row-major slice.
@@ -261,6 +295,59 @@ impl Matrix {
         Ok(out)
     }
 
+    /// Computes `self × rhsᵀ` without allocating a transposed copy of `rhs`.
+    ///
+    /// Equivalent to `self.matmul(&rhs.t())` but avoids cloning `rhs.data`.
+    /// This eliminates one `Vec<f32>` clone per call — hot in RANSAC loops
+    /// (e.g., `recover_rt` × 640 iterations, `recover_pose_from_control_points` × 64).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LevioError::DimensionMismatch`] if `self.ncols() != rhs.ncols()`.
+    pub fn matmul_at(&self, rhs: &Self) -> Result<Self, LevioError> {
+        // self: m×k, rhs: n×k  →  result: m×n  (rhs treated as its own transpose)
+        if self.ncols() != rhs.ncols() {
+            return Err(LevioError::DimensionMismatch {
+                expected: format!("rhs.ncols == {}", self.ncols()),
+                got: format!("{}", rhs.ncols()),
+            });
+        }
+        let m = self.nrows();
+        let k = self.ncols();
+        let n = rhs.nrows();
+        let mut out = Self::zeros(m, n);
+
+        if !self.transposed && !rhs.transposed {
+            // Fast path: A (m×k) and B (n×k) both row-major.
+            // result[i][j] = dot(row i of A, row j of B) — both rows are contiguous.
+            let a = &self.data;
+            let b = &rhs.data;
+            let bk = rhs.phys_cols; // == k
+            let c = &mut out.data;
+            for i in 0..m {
+                for j in 0..n {
+                    let mut sum = 0.0_f32;
+                    for l in 0..k {
+                        sum += a[i * k + l] * b[j * bk + l];
+                    }
+                    c[i * n + j] = sum;
+                }
+            }
+        } else {
+            // General path via get_raw.
+            for i in 0..m {
+                for j in 0..n {
+                    let mut sum = 0.0_f32;
+                    for l in 0..k {
+                        sum += self.get_raw(i, l) * rhs.get_raw(j, l);
+                    }
+                    out.set_raw(i, j, sum);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Computes `Aᵀ A` directly, exploiting the symmetry of the result.
     ///
     /// Equivalent to `self.t().matmul(self)` but:
@@ -269,47 +356,40 @@ impl Matrix {
     #[must_use]
     pub fn ata(&self) -> Self {
         let n = self.ncols();
-        let data = self.ata_inner();
+        let mut data = vec![0.0_f32; n * n];
+        self.ata_into(&mut data);
         Self { phys_rows: n, phys_cols: n, transposed: false, data }
     }
 
-    /// Like [`ata`](Self::ata) but returns the underlying `Vec<f32>` directly.
+    /// Computes `AᵀA` and writes the result into `out` (length must be `n*n`).
     ///
-    /// Used by callers (Jacobi SVD, EPnP) that need a mutable flat buffer to
-    /// pass to in-place linear algebra routines, saving one extra clone.
-    pub(crate) fn ata_data(&self) -> Vec<f32> {
-        self.ata_inner()
-    }
-
-    #[inline]
-    fn ata_inner(&self) -> Vec<f32> {
+    /// Caller is responsible for zeroing `out` beforehand.
+    /// Used by SVD to avoid a heap allocation for the working buffer.
+    pub(crate) fn ata_into(&self, out: &mut [f32]) {
         let m = self.nrows();
         let n = self.ncols();
-        let mut data = vec![0.0_f32; n * n];
+        debug_assert_eq!(out.len(), n * n, "ata_into: out must have length n*n");
         if self.transposed {
             for i in 0..n {
                 for j in i..n {
                     let s: f32 = (0..m).map(|k| self.get_raw(k, i) * self.get_raw(k, j)).sum();
-                    data[i * n + j] = s;
-                    data[j * n + i] = s;
+                    out[i * n + j] = s;
+                    out[j * n + i] = s;
                 }
             }
         } else {
-            // Fast path: logical layout matches physical (row-major), so direct
-            // slice indexing replaces two get_raw branches per inner iteration.
-            let nc = self.phys_cols; // == n when !transposed
+            let nc = self.phys_cols;
             for i in 0..n {
                 for j in i..n {
                     let mut s = 0.0_f32;
                     for k in 0..m {
                         s += self.data[k * nc + i] * self.data[k * nc + j];
                     }
-                    data[i * n + j] = s;
-                    data[j * n + i] = s;
+                    out[i * n + j] = s;
+                    out[j * n + i] = s;
                 }
             }
         }
-        data
     }
 
     /// Multiplies `self` (m×n) by column vector `b` (n), returning an m-vector.
@@ -392,6 +472,13 @@ impl Matrix {
 
     /// Returns the underlying physical data buffer (row-major, pre-transpose).
     ///
+    /// Returns `true` if the matrix is logically transposed (physical storage is column-major).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_transposed(&self) -> bool {
+        self.transposed
+    }
+
     /// Note: if `self.transposed == true` this slice is NOT in logical row-major order.
     /// Use [`to_contiguous`](Self::to_contiguous) to get a logically ordered copy.
     #[must_use]
@@ -555,6 +642,40 @@ mod tests {
         assert_abs_diff_eq!(c.get(0, 1).unwrap(), 22.0, epsilon = 1e-5);
         assert_abs_diff_eq!(c.get(1, 0).unwrap(), 43.0, epsilon = 1e-5);
         assert_abs_diff_eq!(c.get(1, 1).unwrap(), 50.0, epsilon = 1e-5);
+    }
+
+    #[test]
+    fn matmul_at_equals_matmul_t() {
+        // matmul_at(A, B) should equal A.matmul(&B.t()) for all shapes.
+        let a = Matrix::from_slice(2, 3, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let b = Matrix::from_slice(2, 3, &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]).unwrap();
+        let via_t  = a.matmul(&b.t()).unwrap();
+        let direct = a.matmul_at(&b).unwrap();
+        assert_eq!(direct.nrows(), 2);
+        assert_eq!(direct.ncols(), 2);
+        for i in 0..2 {
+            for j in 0..2 {
+                assert_abs_diff_eq!(
+                    direct.get(i, j).unwrap(),
+                    via_t.get(i, j).unwrap(),
+                    epsilon = 1e-5
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matmul_at_3x3_rotation_roundtrip() {
+        // R * Rᵀ should equal I for an orthogonal matrix.
+        // Use a 90° rotation around Z: [[0,-1,0],[1,0,0],[0,0,1]]
+        let r = Matrix::from_slice(3, 3, &[0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+        let rrt = r.matmul_at(&r).unwrap();
+        for i in 0..3 {
+            for j in 0..3 {
+                let expected = if i == j { 1.0 } else { 0.0 };
+                assert_abs_diff_eq!(rrt.get(i, j).unwrap(), expected, epsilon = 1e-6);
+            }
+        }
     }
 
     #[test]

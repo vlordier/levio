@@ -4,9 +4,12 @@
 //! reprojection residuals, and IMU preintegration factors.
 //! Follows the formulation in the LEVIO paper (Section III-E).
 
+#[cfg(not(feature = "std"))]
+use crate::math::FloatExt as _;
 use crate::config;
 use crate::error::LevioError;
 use crate::linalg::matrix::Matrix;
+use crate::linalg::solver::{solve_linear_qr_scratch, QrScratch};
 use crate::optimizer::imu_preintegration::{mat3_mul, mat3_vec, ImuFactorWithBias};
 use crate::pose_graph::PoseGraph;
 use crate::types::{CameraIntrinsics, Point2D, Point3D, Pose};
@@ -30,6 +33,10 @@ pub struct PoseGraphOptimizer {
     k: CameraIntrinsics,
     max_iters: u32,
     damping: f32,
+    /// Reusable scratch buffers for the QR linear solve.
+    qr_scratch: QrScratch,
+    /// Scratch storage for the damped Hessian — avoids `h.clone()` each LM iteration.
+    h_damped_data: Vec<f32>,
 }
 
 impl PoseGraphOptimizer {
@@ -40,6 +47,8 @@ impl PoseGraphOptimizer {
             k,
             max_iters: config::OPTIMIZER_MAX_ITERS,
             damping: config::LM_DAMPING,
+            qr_scratch: QrScratch::new(),
+            h_damped_data: Vec::new(),
         }
     }
 
@@ -53,23 +62,43 @@ impl PoseGraphOptimizer {
     /// # Errors
     ///
     /// Returns [`LevioError`] if the linear sub-problem cannot be solved.
-    pub fn optimize(&self, graph: &mut PoseGraph) -> Result<f32, LevioError> {
+    pub fn optimize(&mut self, graph: &mut PoseGraph) -> Result<f32, LevioError> {
+        let n_poses = graph.keyframe_poses.len();
+        let n_pts = graph.world_points.len();
+        let state_dim = n_poses * config::POSE_DOF + n_pts * config::LANDMARK_DOF;
+
+        // Allocate H and g once; zero-fill at the start of each iteration.
+        let mut h = Matrix::zeros(state_dim, state_dim);
+        let mut g = Matrix::zeros(state_dim, 1);
         let mut total_cost = 0.0_f32;
 
         for _iter in 0..self.max_iters {
-            let (h, g, cost) = self.build_normal_equations(graph)?;
-            total_cost = cost;
+            // Reset accumulators for this iteration.
+            for v in h.as_raw_slice_mut() { *v = 0.0; }
+            for v in g.as_raw_slice_mut() { *v = 0.0; }
+            total_cost = self.fill_normal_equations(graph, &mut h, &mut g);
 
             // Damped normal equations: (H + λ I) δ = g
-            let mut h_damped = h;
+            // Build h_damped in the pre-allocated scratch Vec, then wrap zero-copy.
             let n = g.nrows();
+            let n2 = n * n;
+            if self.h_damped_data.len() < n2 { self.h_damped_data.resize(n2, 0.0); }
+            self.h_damped_data[..n2].copy_from_slice(h.as_raw_slice());
             for i in 0..n {
-                let v = h_damped.get(i, i)? * (1.0 + self.damping);
-                h_damped.set(i, i, v)?;
+                self.h_damped_data[i * n + i] *= 1.0 + self.damping;
             }
+            // Truncate to exactly n2 elements: if state_dim shrank since the last call
+            // (e.g. after keyframe eviction), the scratch Vec would be too large and
+            // Matrix::from_vec would reject it.
+            self.h_damped_data.truncate(n2);
+            // Take the scratch Vec out temporarily so Matrix can own it without copying.
+            let damped_vec = core::mem::take(&mut self.h_damped_data);
+            let h_damped = Matrix::from_vec(n, n, damped_vec)?;
 
-            // Solve for update Δ.
-            let delta = crate::linalg::solver::solve_linear_qr(&h_damped, &g)?;
+            // Solve for update Δ (QrScratch reuses r_data/bvec/hh_buf/x_data).
+            let delta = solve_linear_qr_scratch(&h_damped, &g, &mut self.qr_scratch)?;
+            // Restore the scratch buffer from h_damped (it was modified in-place by QR).
+            self.h_damped_data = h_damped.into_data();
 
             // Apply update to poses and landmarks.
             self.apply_update(graph, &delta);
@@ -86,17 +115,14 @@ impl PoseGraphOptimizer {
 
     // ── Normal equations ──────────────────────────────────────────────────────
 
-    fn build_normal_equations(
+    fn fill_normal_equations(
         &self,
         graph: &PoseGraph,
-    ) -> Result<(Matrix, Matrix, f32), LevioError> {
+        h: &mut Matrix,
+        g: &mut Matrix,
+    ) -> f32 {
         let n_poses = graph.keyframe_poses.len();
         let n_pts = graph.world_points.len();
-        // State vector: 6 DOF per pose (Δt ∈ R³, Δθ ∈ R³) + 3 DOF per landmark.
-        let state_dim = n_poses * 6 + n_pts * 3;
-
-        let mut h = Matrix::zeros(state_dim, state_dim);
-        let mut g = Matrix::zeros(state_dim, 1);
         let mut total_cost = 0.0_f32;
 
         // Reprojection terms.
@@ -120,10 +146,10 @@ impl PoseGraphOptimizer {
             total_cost += w * (res.rx * res.rx + res.ry * res.ry);
 
             // Accumulate into H and g.
-            let pose_offset = pose_idx * 6;
-            let pt_offset = n_poses * 6 + wp_idx * 3;
+            let pose_offset = pose_idx * config::POSE_DOF;
+            let pt_offset = n_poses * config::POSE_DOF + wp_idx * config::LANDMARK_DOF;
             accumulate_hessian(
-                &mut h, &mut g,
+                h, g,
                 &j_pose, &j_point,
                 &res_vec, w,
                 pose_offset, pt_offset,
@@ -135,19 +161,19 @@ impl PoseGraphOptimizer {
             if i + 1 >= n_poses {
                 break;
             }
-            let pose_offset_i = i * 6;
-            let pose_offset_j = (i + 1) * 6;
+            let pose_offset_i = i * config::POSE_DOF;
+            let pose_offset_j = (i + 1) * config::POSE_DOF;
             add_imu_regularisation(
-                &mut h, &mut g,
+                h, g,
                 factor,
                 &graph.keyframe_poses[i],
                 &graph.keyframe_poses[i + 1],
                 pose_offset_i, pose_offset_j,
-            )?;
+            );
             total_cost += imu_factor_cost(factor, &graph.keyframe_poses[i], &graph.keyframe_poses[i + 1]);
         }
 
-        Ok((h, g, total_cost))
+        total_cost
     }
 
     // ── Update application ────────────────────────────────────────────────────
@@ -156,8 +182,8 @@ impl PoseGraphOptimizer {
         let n_poses = graph.keyframe_poses.len();
 
         for (i, pose) in graph.keyframe_poses.iter_mut().enumerate() {
-            let off = i * 6;
-            if off + 5 >= delta.nrows() {
+            let off = i * config::POSE_DOF;
+            if off + config::POSE_DOF > delta.nrows() {
                 break;
             }
             let dt = [
@@ -174,8 +200,8 @@ impl PoseGraphOptimizer {
         }
 
         for (j, pt) in graph.world_points.iter_mut().enumerate() {
-            let off = n_poses * 6 + j * 3;
-            if off + 2 >= delta.nrows() {
+            let off = n_poses * config::POSE_DOF + j * config::LANDMARK_DOF;
+            if off + config::LANDMARK_DOF > delta.nrows() {
                 break;
             }
             pt.x += delta.get_raw(off, 0);
@@ -188,13 +214,14 @@ impl PoseGraphOptimizer {
 // ── Per-residual Jacobians ────────────────────────────────────────────────────
 
 /// Returns the reprojection residual and its Jacobians w.r.t.
-/// pose (2×6) and point (2×3).
+/// pose (2×POSE_DOF) and point (2×LANDMARK_DOF).
+#[inline]
 fn compute_reprojection_jacobian(
     wp: &Point3D,
     ip: &Point2D,
     pose: &Pose,
     k: &CameraIntrinsics,
-) -> (ReprojResidual, [[f32; 6]; 2], [[f32; 3]; 2]) {
+) -> (ReprojResidual, [[f32; config::POSE_DOF]; 2], [[f32; config::LANDMARK_DOF]; 2]) {
     let x = pose[0] * wp.x + pose[1] * wp.y + pose[2] * wp.z + pose[3];
     let y = pose[4] * wp.x + pose[5] * wp.y + pose[6] * wp.z + pose[7];
     let z = pose[8] * wp.x + pose[9] * wp.y + pose[10] * wp.z + pose[11];
@@ -241,7 +268,7 @@ fn compute_reprojection_jacobian(
     // J_pose (2×6): [d/dt | d/dtheta]
     // d(proj)/d(t)     = J_proj * I
     // d(proj)/d(theta) = J_proj * [-[x_cam]×]  (cross-product form, no array alloc)
-    let j_pose_row = |proj_row: &[f32; 3]| -> [f32; 6] {
+    let j_pose_row = |proj_row: &[f32; config::LANDMARK_DOF]| -> [f32; config::POSE_DOF] {
         [
             proj_row[0],
             proj_row[1],
@@ -258,23 +285,25 @@ fn compute_reprojection_jacobian(
 }
 
 /// # Safety
-/// Caller must guarantee `pose_off + 5 < h.nrows()` and `pt_off + 2 < h.nrows()`.
+/// Caller must guarantee `pose_off + POSE_DOF - 1 < h.nrows()` and
+/// `pt_off + LANDMARK_DOF - 1 < h.nrows()`.
 /// `build_normal_equations` ensures this via the prior `pose_idx < n_poses` /
-/// `wp_idx < n_pts` guards and the `state_dim = n_poses*6 + n_pts*3` invariant.
+/// `wp_idx < n_pts` guards and the `state_dim` invariant.
+#[inline]
 fn accumulate_hessian(
     h: &mut Matrix,
     g: &mut Matrix,
-    j_pose: &[[f32; 6]; 2],
-    j_pt: &[[f32; 3]; 2],
+    j_pose: &[[f32; config::POSE_DOF]; 2],
+    j_pt: &[[f32; config::LANDMARK_DOF]; 2],
     residual: &[f32; 2],
     weight: f32,
     pose_off: usize,
     pt_off: usize,
 ) {
     // H += Jᵀ W J,  g += Jᵀ W r  (bounds already checked by caller)
-    // Pose block (6×6).
-    for i in 0..6 {
-        for j in 0..6 {
+    // Pose block (POSE_DOF × POSE_DOF).
+    for i in 0..config::POSE_DOF {
+        for j in 0..config::POSE_DOF {
             let val = h.get_raw(pose_off + i, pose_off + j)
                 + weight * (j_pose[0][i] * j_pose[0][j] + j_pose[1][i] * j_pose[1][j]);
             h.set_raw(pose_off + i, pose_off + j, val);
@@ -284,9 +313,9 @@ fn accumulate_hessian(
         g.set_raw(pose_off + i, 0, gv);
     }
 
-    // Point block (3×3).
-    for i in 0..3 {
-        for j in 0..3 {
+    // Point block (LANDMARK_DOF × LANDMARK_DOF).
+    for i in 0..config::LANDMARK_DOF {
+        for j in 0..config::LANDMARK_DOF {
             let val = h.get_raw(pt_off + i, pt_off + j)
                 + weight * (j_pt[0][i] * j_pt[0][j] + j_pt[1][i] * j_pt[1][j]);
             h.set_raw(pt_off + i, pt_off + j, val);
@@ -297,8 +326,8 @@ fn accumulate_hessian(
     }
 
     // Off-diagonal pose–point block.
-    for i in 0..6 {
-        for j in 0..3 {
+    for i in 0..config::POSE_DOF {
+        for j in 0..config::LANDMARK_DOF {
             let v1 = h.get_raw(pose_off + i, pt_off + j)
                 + weight * (j_pose[0][i] * j_pt[0][j] + j_pose[1][i] * j_pt[1][j]);
             h.set_raw(pose_off + i, pt_off + j, v1);
@@ -307,6 +336,25 @@ fn accumulate_hessian(
     }
 }
 
+/// Returns `[rx, ry, rz]`: the IMU position residual `(p_j − p_i) − Δp`.
+///
+/// Shared by [`add_imu_regularisation`] and [`imu_factor_cost`] to avoid
+/// duplicating the residual formula.
+#[inline]
+fn imu_position_residual(factor: &ImuFactorWithBias, pose_i: &Pose, pose_j: &Pose) -> [f32; 3] {
+    let dp = factor.base.dp;
+    [
+        (pose_j[3]  - pose_i[3])  - dp.x,
+        (pose_j[7]  - pose_i[7])  - dp.y,
+        (pose_j[11] - pose_i[11]) - dp.z,
+    ]
+}
+
+// Bounds are guaranteed by build_normal_equations:
+//   off_i = i * POSE_DOF, off_j = (i+1) * POSE_DOF, both + 2 < state_dim.
+// get_raw/set_raw bypass the checked API to avoid 12 redundant bounds checks
+// per IMU factor per optimizer iteration.
+#[inline]
 fn add_imu_regularisation(
     h: &mut Matrix,
     g: &mut Matrix,
@@ -315,35 +363,22 @@ fn add_imu_regularisation(
     pose_j: &Pose,
     off_i: usize,
     off_j: usize,
-) -> Result<(), LevioError> {
-    // Lightweight IMU position residual: Δp - (p_j - p_i)
-    let dp = factor.base.dp;
-    let rx = (pose_j[3] - pose_i[3]) - dp.x;
-    let ry = (pose_j[7] - pose_i[7]) - dp.y;
-    let rz = (pose_j[11] - pose_i[11]) - dp.z;
+) {
+    let [rx, ry, rz] = imu_position_residual(factor, pose_i, pose_j);
     let w = config::IMU_POSITION_WEIGHT;
 
     // Diagonal contribution to translation DOFs.
     for k in 0..3 {
         let (ri, rj) = match k { 0 => (rx, -rx), 1 => (ry, -ry), _ => (rz, -rz) };
-        let hi = h.get(off_i + k, off_i + k)? + w;
-        h.set(off_i + k, off_i + k, hi)?;
-        let hj = h.get(off_j + k, off_j + k)? + w;
-        h.set(off_j + k, off_j + k, hj)?;
-
-        let gi = g.get(off_i + k, 0)? + w * ri;
-        g.set(off_i + k, 0, gi)?;
-        let gj = g.get(off_j + k, 0)? + w * rj;
-        g.set(off_j + k, 0, gj)?;
+        h.set_raw(off_i + k, off_i + k, h.get_raw(off_i + k, off_i + k) + w);
+        h.set_raw(off_j + k, off_j + k, h.get_raw(off_j + k, off_j + k) + w);
+        g.set_raw(off_i + k, 0, g.get_raw(off_i + k, 0) + w * ri);
+        g.set_raw(off_j + k, 0, g.get_raw(off_j + k, 0) + w * rj);
     }
-    Ok(())
 }
 
 fn imu_factor_cost(factor: &ImuFactorWithBias, pose_i: &Pose, pose_j: &Pose) -> f32 {
-    let dp = factor.base.dp;
-    let rx = (pose_j[3] - pose_i[3]) - dp.x;
-    let ry = (pose_j[7] - pose_i[7]) - dp.y;
-    let rz = (pose_j[11] - pose_i[11]) - dp.z;
+    let [rx, ry, rz] = imu_position_residual(factor, pose_i, pose_j);
     let w = config::IMU_POSITION_WEIGHT;
     w * (rx * rx + ry * ry + rz * rz)
 }
@@ -376,7 +411,7 @@ fn apply_pose_update(pose: &mut Pose, dt: &[f32; 3], dtheta: &[f32; 3]) {
 
 impl super::Optimizer for PoseGraphOptimizer {
     #[inline]
-    fn optimize(&self, graph: &mut PoseGraph) -> Result<f32, LevioError> {
+    fn optimize(&mut self, graph: &mut PoseGraph) -> Result<f32, LevioError> {
         PoseGraphOptimizer::optimize(self, graph)
     }
 }
@@ -426,15 +461,15 @@ mod tests {
         use crate::pose_graph::PoseGraph;
         use crate::types::{CameraIntrinsics, OrbFeatures};
 
-        fn run<O: Optimizer>(opt: &O, graph: &mut PoseGraph) -> f32 {
+        fn run<O: Optimizer>(opt: &mut O, graph: &mut PoseGraph) -> f32 {
             opt.optimize(graph).unwrap_or(0.0)
         }
 
         let k = CameraIntrinsics::default();
-        let opt = PoseGraphOptimizer::new(k);
+        let mut opt = PoseGraphOptimizer::new(k);
         let mut graph = PoseGraph::new();
         graph.add_first_keyframe(&OrbFeatures::default());
-        let cost = run(&opt, &mut graph);
+        let cost = run(&mut opt, &mut graph);
         // Empty graph: cost should be zero (no residuals).
         assert_abs_diff_eq!(cost, 0.0, epsilon = 1e-6);
     }

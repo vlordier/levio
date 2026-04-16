@@ -3,6 +3,8 @@
 //! Mirrors `pose_graph.h` and `vio_definitions.h` from the C GAP9 port, using
 //! idiomatic Rust `Vec`-backed storage rather than fixed-size L2 arrays.
 
+#[cfg(not(feature = "std"))]
+use alloc::{vec, vec::Vec};
 use crate::optimizer::imu_preintegration::ImuFactorWithBias;
 use crate::types::{OrbDescriptor, OrbFeatures, Point2D, Point3D, Pose};
 
@@ -48,6 +50,12 @@ pub struct PoseGraph {
 
     /// Statistics.
     pub stats: PoseGraphStats,
+
+    // ── Per-call scratch (not part of the logical state) ──────────────────────
+    /// Scratch: stale-flag per world point; reused by `age_world_points`.
+    stale_scratch: Vec<bool>,
+    /// Scratch: old→new index remap; reused by `age_world_points`.
+    remap_scratch: Vec<u16>,
 }
 
 /// Running statistics for the pose graph.
@@ -140,9 +148,12 @@ impl PoseGraph {
         let n = self.world_point_ages.len();
 
         // Age every point; record whether each one is stale.
-        // Single pass over world_point_ages — no separate allocation for indices.
+        // Reuse scratch buffers (grown lazily) to avoid two per-call Vec allocs.
+        if self.stale_scratch.len() < n { self.stale_scratch.resize(n, false); }
+        let stale = &mut self.stale_scratch[..n];
+        for s in stale.iter_mut() { *s = false; }
+
         let mut any_stale = false;
-        let mut stale = vec![false; n];
         for (s, age) in stale.iter_mut().zip(self.world_point_ages.iter_mut()) {
             *age = age.saturating_add(1);
             if *age > max_age {
@@ -157,7 +168,9 @@ impl PoseGraph {
 
         // Build old-index → new-index remap table.
         // Entries for stale points are set to u16::MAX (sentinel = removed).
-        let mut remap = vec![u16::MAX; n];
+        if self.remap_scratch.len() < n { self.remap_scratch.resize(n, u16::MAX); }
+        let remap = &mut self.remap_scratch[..n];
+        for r in remap.iter_mut() { *r = u16::MAX; }
         let mut next = 0_u16;
         for (i, &s) in stale.iter().enumerate() {
             if !s {
@@ -308,6 +321,58 @@ mod tests {
         let ids: Vec<u16> = graph.observations.iter().map(|o| o.wp_id).collect();
         assert!(ids.contains(&0), "observation for old wp 0 should survive with new id 0");
         assert!(ids.contains(&1), "observation for old wp 2 should be remapped to new id 1");
+    }
+
+    #[test]
+    fn evict_oldest_keyframe_remaps_observation_pose_ids() {
+        // Two keyframes; the second has an observation at pose_id=1.
+        // After filling the window (triggering eviction), all surviving observations
+        // must still reference valid pose indices.
+        let mut graph = PoseGraph::new();
+        let feats = OrbFeatures::default();
+        graph.add_first_keyframe(&feats);
+
+        graph.add_world_point(Point3D::default(), [0_u32; 8]);
+        let obs = vec![Observation {
+            keypoint: Point2D::new(10, 10),
+            wp_id: 0,
+            pose_id: 1,
+        }];
+        graph.add_keyframe(identity_pose(), Point3D::default(), empty_imu_factor(), obs);
+
+        // Fill window to trigger evictions.
+        let max = usize::from(crate::config::MAX_KEYFRAMES);
+        for _ in 2..=max {
+            graph.add_keyframe(
+                identity_pose(),
+                Point3D::default(),
+                empty_imu_factor(),
+                Vec::new(),
+            );
+        }
+
+        let n_kf = graph.num_keyframes();
+        for obs in &graph.observations {
+            assert!(
+                usize::from(obs.pose_id) < n_kf,
+                "pose_id {} is out of range for {} keyframes",
+                obs.pose_id,
+                n_kf,
+            );
+        }
+    }
+
+    #[test]
+    fn add_keyframe_increments_stats() {
+        let mut graph = PoseGraph::new();
+        graph.add_first_keyframe(&OrbFeatures::default());
+        assert_eq!(graph.stats.total_keyframes, 1);
+        assert_eq!(graph.stats.total_frames, 1);
+
+        let obs = vec![Observation { keypoint: Point2D::new(0, 0), wp_id: 0, pose_id: 1 }];
+        graph.add_keyframe(identity_pose(), Point3D::default(), empty_imu_factor(), obs);
+        assert_eq!(graph.stats.total_keyframes, 2);
+        assert_eq!(graph.stats.total_observations, 1);
     }
 
     #[test]
