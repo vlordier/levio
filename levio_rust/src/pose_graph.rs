@@ -129,24 +129,68 @@ impl PoseGraph {
     }
 
     /// Increments the age of all world points and removes stale ones.
+    ///
+    /// Uses stable compaction so that surviving world-point indices remain
+    /// contiguous and all observation `wp_id` values are remapped correctly.
+    /// This avoids the O(k × |obs|) cost of k separate `retain` passes and
+    /// fixes a correctness issue where `swap_remove` would silently invalidate
+    /// observation indices for the swapped-in element.
     pub fn age_world_points(&mut self) {
         let max_age = crate::config::MAX_WORLD_POINT_AGE;
-        let mut to_remove: Vec<usize> = Vec::new();
-        for (i, age) in self.world_point_ages.iter_mut().enumerate() {
+        let n = self.world_point_ages.len();
+
+        // Age every point; record whether each one is stale.
+        // Single pass over world_point_ages — no separate allocation for indices.
+        let mut any_stale = false;
+        let mut stale = vec![false; n];
+        for (s, age) in stale.iter_mut().zip(self.world_point_ages.iter_mut()) {
             *age = age.saturating_add(1);
             if *age > max_age {
-                to_remove.push(i);
+                *s = true;
+                any_stale = true;
             }
         }
-        // Remove in reverse order to preserve indices.
-        for &idx in to_remove.iter().rev() {
-            self.world_points.swap_remove(idx);
-            self.world_descriptors.swap_remove(idx);
-            self.world_point_ages.swap_remove(idx);
-            // Invalidate observations referencing this point.
-            debug_assert!(u16::try_from(idx).is_ok(), "world point index exceeds u16::MAX");
-            let wp_id = idx as u16;
-            self.observations.retain(|o| o.wp_id != wp_id);
+
+        if !any_stale {
+            return;
+        }
+
+        // Build old-index → new-index remap table.
+        // Entries for stale points are set to u16::MAX (sentinel = removed).
+        let mut remap = vec![u16::MAX; n];
+        let mut next = 0_u16;
+        for (i, &s) in stale.iter().enumerate() {
+            if !s {
+                remap[i] = next;
+                next += 1;
+            }
+        }
+
+        // Compact world point arrays in stable order (preserves relative ordering).
+        let mut dst = 0;
+        for src in 0..n {
+            if !stale[src] {
+                if dst != src {
+                    self.world_points[dst]      = self.world_points[src];
+                    self.world_descriptors[dst] = self.world_descriptors[src];
+                    self.world_point_ages[dst]  = self.world_point_ages[src];
+                }
+                dst += 1;
+            }
+        }
+        self.world_points.truncate(dst);
+        self.world_descriptors.truncate(dst);
+        self.world_point_ages.truncate(dst);
+
+        // Remove observations for stale points and remap surviving wp_ids —
+        // a single O(|obs|) pass replaces the previous O(k × |obs|) multi-retain.
+        self.observations.retain(|o| {
+            let i = usize::from(o.wp_id);
+            i < remap.len() && remap[i] != u16::MAX
+        });
+        for o in &mut self.observations {
+            // Safe: retain above guarantees remap[o.wp_id] != u16::MAX.
+            o.wp_id = remap[usize::from(o.wp_id)];
         }
     }
 
@@ -233,5 +277,48 @@ mod tests {
             graph.world_points.is_empty(),
             "stale world point should have been evicted"
         );
+    }
+
+    #[test]
+    fn age_world_points_remaps_observations_correctly() {
+        // Add three world points: indices 0, 1, 2.
+        // Mark index 1 as stale; 0 and 2 survive.
+        // After compaction: old 0 → new 0, old 2 → new 1.
+        // Observations referencing old 1 must be dropped; old 2 remapped to 1.
+        let mut graph = PoseGraph::new();
+        let feats = OrbFeatures::default();
+        graph.add_first_keyframe(&feats);
+
+        for _ in 0..3 {
+            graph.add_world_point(Point3D::default(), [0_u32; 8]);
+        }
+        // Add one observation per world point.
+        graph.observations.push(Observation { keypoint: Point2D::new(10, 10), wp_id: 0, pose_id: 0 });
+        graph.observations.push(Observation { keypoint: Point2D::new(20, 20), wp_id: 1, pose_id: 0 });
+        graph.observations.push(Observation { keypoint: Point2D::new(30, 30), wp_id: 2, pose_id: 0 });
+
+        // Make world point 1 stale.
+        graph.world_point_ages[1] = crate::config::MAX_WORLD_POINT_AGE;
+        graph.age_world_points();
+
+        assert_eq!(graph.world_points.len(), 2, "two points should survive");
+        // Observation for old wp_id=1 must be removed.
+        assert_eq!(graph.observations.len(), 2, "observation for stale point must be dropped");
+        // Surviving observations: old wp_id=0 → new 0; old wp_id=2 → new 1.
+        let ids: Vec<u16> = graph.observations.iter().map(|o| o.wp_id).collect();
+        assert!(ids.contains(&0), "observation for old wp 0 should survive with new id 0");
+        assert!(ids.contains(&1), "observation for old wp 2 should be remapped to new id 1");
+    }
+
+    #[test]
+    fn age_world_points_noop_when_none_stale() {
+        let mut graph = PoseGraph::new();
+        graph.add_world_point(Point3D::new(1.0, 0.0, 5.0), [0; 8]);
+        graph.observations.push(Observation { keypoint: Point2D::new(5, 5), wp_id: 0, pose_id: 0 });
+        // Age is 0, below threshold — nothing should be removed.
+        graph.age_world_points();
+        assert_eq!(graph.world_points.len(), 1);
+        assert_eq!(graph.observations.len(), 1);
+        assert_eq!(graph.world_point_ages[0], 1);
     }
 }

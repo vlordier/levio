@@ -146,9 +146,10 @@ fn eight_point(
     let ata = a.ata();
     let (_, _, v) = svd::svd(&ata)?;
 
-    // f = last column of V (smallest singular value).
-    let f_vec: Vec<f32> = (0..9).map(|r| v.get_raw(r, 8)).collect();
-    let f = Matrix::from_slice(3, 3, &f_vec)?;
+    // f = last column of V (smallest singular value); use a stack array to avoid allocation.
+    let mut f_data = [0.0_f32; 9];
+    for (i, slot) in f_data.iter_mut().enumerate() { *slot = v.get_raw(i, 8); }
+    let f = Matrix::from_slice(3, 3, &f_data)?;
 
     // Enforce rank-2 constraint: zero the smallest singular value of F.
     let (u_f, mut s_f, v_f) = svd::svd(&f)?;

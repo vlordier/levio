@@ -321,7 +321,7 @@ fn add_imu_regularisation(
     let rx = (pose_j[3] - pose_i[3]) - dp.x;
     let ry = (pose_j[7] - pose_i[7]) - dp.y;
     let rz = (pose_j[11] - pose_i[11]) - dp.z;
-    let w = config::IMU_WEIGHT_SCALE / (config::ACCEL_NOISE_DENSITY * config::ACCEL_NOISE_DENSITY);
+    let w = config::IMU_POSITION_WEIGHT;
 
     // Diagonal contribution to translation DOFs.
     for k in 0..3 {
@@ -344,7 +344,7 @@ fn imu_factor_cost(factor: &ImuFactorWithBias, pose_i: &Pose, pose_j: &Pose) -> 
     let rx = (pose_j[3] - pose_i[3]) - dp.x;
     let ry = (pose_j[7] - pose_i[7]) - dp.y;
     let rz = (pose_j[11] - pose_i[11]) - dp.z;
-    let w = config::IMU_WEIGHT_SCALE / (config::ACCEL_NOISE_DENSITY * config::ACCEL_NOISE_DENSITY);
+    let w = config::IMU_POSITION_WEIGHT;
     w * (rx * rx + ry * ry + rz * rz)
 }
 
@@ -370,6 +370,15 @@ fn apply_pose_update(pose: &mut Pose, dt: &[f32; 3], dtheta: &[f32; 3]) {
     pose[3]  = t_old[0] + d_t_world[0];
     pose[7]  = t_old[1] + d_t_world[1];
     pose[11] = t_old[2] + d_t_world[2];
+}
+
+// ── Trait impls ───────────────────────────────────────────────────────────────
+
+impl super::Optimizer for PoseGraphOptimizer {
+    #[inline]
+    fn optimize(&self, graph: &mut PoseGraph) -> Result<f32, LevioError> {
+        PoseGraphOptimizer::optimize(self, graph)
+    }
 }
 
 // ── Robust loss ───────────────────────────────────────────────────────────────
@@ -409,5 +418,32 @@ mod tests {
         apply_pose_update(&mut pose, &[1.0, 0.0, 0.0], &[0.0; 3]);
         assert_abs_diff_eq!(pose[3], 1.0, epsilon = 1e-6);
         assert_abs_diff_eq!(pose[7], 0.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn optimizer_trait_static_dispatch() {
+        use crate::optimizer::Optimizer;
+        use crate::pose_graph::PoseGraph;
+        use crate::types::{CameraIntrinsics, OrbFeatures};
+
+        fn run<O: Optimizer>(opt: &O, graph: &mut PoseGraph) -> f32 {
+            opt.optimize(graph).unwrap_or(0.0)
+        }
+
+        let k = CameraIntrinsics::default();
+        let opt = PoseGraphOptimizer::new(k);
+        let mut graph = PoseGraph::new();
+        graph.add_first_keyframe(&OrbFeatures::default());
+        let cost = run(&opt, &mut graph);
+        // Empty graph: cost should be zero (no residuals).
+        assert_abs_diff_eq!(cost, 0.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn imu_position_weight_matches_formula() {
+        // Verify that the precomputed constant equals the expected value.
+        let expected = config::IMU_WEIGHT_SCALE
+            / (config::ACCEL_NOISE_DENSITY * config::ACCEL_NOISE_DENSITY);
+        assert_abs_diff_eq!(config::IMU_POSITION_WEIGHT, expected, epsilon = 1e-6);
     }
 }

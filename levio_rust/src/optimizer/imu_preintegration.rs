@@ -5,7 +5,7 @@
 //! The formulation follows the C port and the LEVIO paper (Section III-D).
 
 use crate::config;
-use crate::types::{ImuBias, ImuMeasurement, Point3D};
+use crate::types::{ImuBias, ImuMeasurement, Mat3, Point3D};
 
 // ── SO(3) utilities ───────────────────────────────────────────────────────────
 
@@ -14,7 +14,7 @@ use crate::types::{ImuBias, ImuMeasurement, Point3D};
 /// For `‖ω‖ < ε` the small-angle approximation `I + [ω]×` is used.
 #[must_use]
 #[inline]
-pub fn exp_so3(omega: [f32; 3]) -> [f32; 9] {
+pub fn exp_so3(omega: [f32; 3]) -> Mat3 {
     let theta_sq = omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2];
     let theta = theta_sq.sqrt();
 
@@ -53,7 +53,7 @@ pub fn exp_so3(omega: [f32; 3]) -> [f32; 9] {
 /// Multiplies two 3×3 rotation matrices (row-major).
 #[must_use]
 #[inline]
-pub fn mat3_mul(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
+pub fn mat3_mul(a: &Mat3, b: &Mat3) -> Mat3 {
     [
         a[0]*b[0] + a[1]*b[3] + a[2]*b[6],
         a[0]*b[1] + a[1]*b[4] + a[2]*b[7],
@@ -70,7 +70,7 @@ pub fn mat3_mul(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
 /// Applies a 3×3 rotation matrix to a 3-vector.
 #[must_use]
 #[inline]
-pub fn mat3_vec(r: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
+pub fn mat3_vec(r: &Mat3, v: [f32; 3]) -> [f32; 3] {
     [
         r[0] * v[0] + r[1] * v[1] + r[2] * v[2],
         r[3] * v[0] + r[4] * v[1] + r[5] * v[2],
@@ -78,11 +78,22 @@ pub fn mat3_vec(r: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Returns the transpose of a 3×3 row-major matrix.
+#[must_use]
+#[inline]
+pub fn mat3_transpose(m: &Mat3) -> Mat3 {
+    [
+        m[0], m[3], m[6],
+        m[1], m[4], m[7],
+        m[2], m[5], m[8],
+    ]
+}
+
 /// Computes the 3×3 skew-symmetric (cross-product) matrix of a vector.
 #[must_use]
 #[inline]
 #[rustfmt::skip]
-pub fn skew(v: [f32; 3]) -> [f32; 9] {
+pub fn skew(v: [f32; 3]) -> Mat3 {
     [  0.0, -v[2],  v[1],
       v[2],   0.0, -v[0],
      -v[1],  v[0],   0.0 ]
@@ -101,7 +112,7 @@ pub struct ImuFactor {
     /// Integrated velocity delta Δv (m/s).
     pub dv: Point3D,
     /// Integrated rotation delta ΔR (3×3 row-major).
-    pub dr: [f32; 9],
+    pub dr: Mat3,
 }
 
 /// Extended factor including first-order bias-correction Jacobians.
@@ -111,28 +122,27 @@ pub struct ImuFactorWithBias {
     /// Core preintegrated factor.
     pub base: ImuFactor,
     /// ∂ΔR / ∂δbg (3×3, row-major).
-    pub j_r_bg: [f32; 9],
+    pub j_r_bg: Mat3,
     /// ∂Δp / ∂δbg (3×3, row-major).
-    pub j_p_bg: [f32; 9],
+    pub j_p_bg: Mat3,
     /// ∂Δp / ∂δba (3×3, row-major).
-    pub j_p_ba: [f32; 9],
+    pub j_p_ba: Mat3,
     /// ∂Δv / ∂δbg (3×3, row-major).
-    pub j_v_bg: [f32; 9],
+    pub j_v_bg: Mat3,
     /// ∂Δv / ∂δba (3×3, row-major).
-    pub j_v_ba: [f32; 9],
+    pub j_v_ba: Mat3,
 }
 
 impl ImuFactorWithBias {
     /// Returns a zero-initialised factor (identity rotation, zero increments).
     #[must_use]
     pub fn identity() -> Self {
-        let eye = [1.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
         Self {
             base: ImuFactor {
                 dt: 0.0,
                 dp: Point3D::default(),
                 dv: Point3D::default(),
-                dr: eye,
+                dr: config::IDENTITY_MAT3,
             },
             j_r_bg: [0.0; 9],
             j_p_bg: [0.0; 9],
@@ -307,6 +317,25 @@ impl ImuPreintegrator {
     }
 }
 
+// ── Trait impls ───────────────────────────────────────────────────────────────
+
+impl super::Preintegrator for ImuPreintegrator {
+    #[inline]
+    fn process(&mut self, measurements: &[ImuMeasurement]) {
+        ImuPreintegrator::process(self, measurements);
+    }
+
+    #[inline]
+    fn extract_and_reset(&mut self) -> ImuFactorWithBias {
+        ImuPreintegrator::extract_and_reset(self)
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        ImuPreintegrator::reset(self);
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -335,17 +364,58 @@ mod tests {
     #[test]
     fn exp_so3_rotation_is_orthogonal() {
         let r = exp_so3([0.3_f32, 0.2, 0.1]);
-        let rt = [
-            r[0], r[3], r[6],
-            r[1], r[4], r[7],
-            r[2], r[5], r[8],
-        ];
+        let rt = mat3_transpose(&r);
         let rrt = mat3_mul(&r, &rt);
         for i in 0..3 {
             for j in 0..3 {
                 assert_abs_diff_eq!(rrt[i * 3 + j], if i == j { 1.0 } else { 0.0 }, epsilon = 1e-5);
             }
         }
+    }
+
+    #[test]
+    fn mat3_transpose_involution() {
+        // Transposing twice should return the original matrix.
+        let m: Mat3 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let tt = mat3_transpose(&mat3_transpose(&m));
+        for (a, b) in m.iter().zip(tt.iter()) {
+            assert_abs_diff_eq!(a, b, epsilon = 1e-7);
+        }
+    }
+
+    #[test]
+    fn mat3_transpose_swaps_off_diagonal() {
+        let m: Mat3 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let mt = mat3_transpose(&m);
+        // m[1] = 2 (row0,col1) should become mt[3] (row1,col0)
+        assert_abs_diff_eq!(m[1], mt[3], epsilon = 1e-7);
+        assert_abs_diff_eq!(m[2], mt[6], epsilon = 1e-7);
+        assert_abs_diff_eq!(m[5], mt[7], epsilon = 1e-7);
+    }
+
+    #[test]
+    fn identity_factor_uses_config_identity() {
+        let f = ImuFactorWithBias::identity();
+        for (a, b) in f.base.dr.iter().zip(config::IDENTITY_MAT3.iter()) {
+            assert_abs_diff_eq!(a, b, epsilon = 1e-7);
+        }
+    }
+
+    #[test]
+    fn preintegrator_trait_dispatch() {
+        use super::super::Preintegrator;
+
+        fn run<P: Preintegrator>(p: &mut P, meas: &[ImuMeasurement]) -> ImuFactorWithBias {
+            p.process(meas);
+            p.extract_and_reset()
+        }
+
+        let mut integ = ImuPreintegrator::new(ImuBias::default());
+        let measurements: Vec<ImuMeasurement> = (0..5)
+            .map(|i| make_meas(i as f32 * 0.005, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+            .collect();
+        let factor = run(&mut integ, &measurements);
+        assert_abs_diff_eq!(factor.base.dp.x, 0.0, epsilon = 1e-6);
     }
 
     #[test]

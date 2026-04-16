@@ -173,7 +173,12 @@ impl ImageData {
     }
 }
 
-// ── Pose ──────────────────────────────────────────────────────────────────────
+// ── Rotation / Pose ───────────────────────────────────────────────────────────
+
+/// 3×3 row-major rotation matrix (`float[9]` in C).
+///
+/// Stored as `[r00, r01, r02, r10, r11, r12, r20, r21, r22]`.
+pub type Mat3 = [f32; 9];
 
 /// A 4×4 row-major SE(3) transformation matrix `[R | t; 0 0 0 1]`.
 pub type Pose = [f32; 16];

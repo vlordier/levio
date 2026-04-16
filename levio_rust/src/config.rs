@@ -199,6 +199,22 @@ pub const NUMERICAL_ZERO_THRESHOLD: f32 = 1e-12;
 /// Squared vector norms below this threshold indicate the zero vector.
 pub const VECTOR_ZERO_NORM_THRESHOLD: f32 = 1e-26;
 
+// ── Precomputed factors ────────────────────────────────────────────────────────
+
+/// IMU position factor information weight: `IMU_WEIGHT_SCALE / σ_a²` (s⁴/m²).
+///
+/// Precomputed to avoid repeating the division in every optimizer iteration.
+pub const IMU_POSITION_WEIGHT: f32 = IMU_WEIGHT_SCALE / (ACCEL_NOISE_DENSITY * ACCEL_NOISE_DENSITY);
+
+// ── Fixed rotation constants ───────────────────────────────────────────────────
+
+/// 3×3 identity rotation matrix (row-major, C: `float[9]`).
+pub const IDENTITY_MAT3: [f32; 9] = [
+    1.0, 0.0, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.0, 1.0,
+];
+
 // ── Descriptor Layout ──────────────────────────────────────────────────────────
 
 /// Number of `u32` words in a 256-bit ORB/BRIEF descriptor (256 / 32 = 8).
