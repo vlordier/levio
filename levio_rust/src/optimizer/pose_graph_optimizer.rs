@@ -38,7 +38,7 @@ impl PoseGraphOptimizer {
     pub fn new(k: CameraIntrinsics) -> Self {
         Self {
             k,
-            max_iters: 8,
+            max_iters: config::OPTIMIZER_MAX_ITERS,
             damping: config::LM_DAMPING,
         }
     }
@@ -76,7 +76,7 @@ impl PoseGraphOptimizer {
 
             // Check convergence.
             let update_norm: f32 = delta.as_raw_slice().iter().map(|v| v * v).sum::<f32>().sqrt();
-            if update_norm < 1e-6 {
+            if update_norm < config::OPTIMIZER_CONVERGENCE_THRESHOLD {
                 break;
             }
         }

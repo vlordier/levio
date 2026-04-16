@@ -142,7 +142,8 @@ pub fn svd(a: &Matrix) -> Result<(Matrix, Vec<f32>, Matrix), LevioError> {
     let mut d = vec![0.0_f32; n];
 
     // Use more iterations for large matrices.
-    let max_iter = (crate::config::SVD_MAX_ITER_JACOBI as usize).max(n * 20);
+    let max_iter = (crate::config::SVD_MAX_ITER_JACOBI as usize)
+        .max(n * crate::config::SVD_JACOBI_N_FACTOR);
     let tol = crate::config::SVD_TOL_JACOBI;
 
     // Allow non-convergence; we use the best-effort result.

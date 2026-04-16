@@ -8,6 +8,13 @@ use crate::config;
 use crate::error::LevioError;
 use crate::linalg::matrix::Matrix;
 use crate::linalg::svd;
+
+// ── Module-level constants ─────────────────────────────────────────────────────
+
+/// Number of EPnP control points (one centroid + 3 principal-axis points).
+const EPNP_CTRL_PTS: usize = 4;
+/// Degrees of freedom in the EPnP null-space basis (control_pts × 3 coordinates).
+const EPNP_DOF: usize = EPNP_CTRL_PTS * 3;
 use crate::types::{CameraIntrinsics, FeatureMatch, OrbFeatures, Point2D, Point3D, Pose};
 
 /// Pose estimate returned by the EPnP RANSAC solver.
@@ -39,8 +46,8 @@ pub fn ransac_epnp(
     rng_seed: u32,
 ) -> Result<EpnpResult, LevioError> {
     let n = world_pts.len();
-    if n < 6 {
-        return Err(LevioError::InsufficientCorrespondences { needed: 6, got: n });
+    if n < config::EPNP_SAMPLE_SIZE {
+        return Err(LevioError::InsufficientCorrespondences { needed: config::EPNP_SAMPLE_SIZE, got: n });
     }
     if image_pts.len() != n {
         return Err(LevioError::DimensionMismatch {
@@ -55,7 +62,7 @@ pub fn ransac_epnp(
 
     for _ in 0..iters {
         // Sample 6 correspondences.
-        let sample = sample_k(&mut rng, n, 6);
+        let sample = sample_k(&mut rng, n, config::EPNP_SAMPLE_SIZE);
         let s_world: Vec<Point3D> = sample.iter().map(|&i| world_pts[i]).collect();
         let s_img: Vec<Point2D> = sample.iter().map(|&i| image_pts[i]).collect();
 
@@ -124,27 +131,28 @@ fn epnp_solve(
     // ── Step 4: Null space of MᵀM ────────────────────────────────────────────
 
     let mut mtm_data = m.ata_data(); // AᵀA in one pass, no transpose allocation
-    let mut v12 = vec![0.0_f32; 144];
-    let mut d12 = vec![0.0_f32; 12];
-    let _ = svd::jacobi_eigen(&mut mtm_data, &mut v12, &mut d12, 12, 200, 1e-10);
+    let mut v_dof = vec![0.0_f32; EPNP_DOF * EPNP_DOF];
+    let mut d_dof = vec![0.0_f32; EPNP_DOF];
+    let max_iter = EPNP_DOF * config::SVD_JACOBI_N_FACTOR;
+    let _ = svd::jacobi_eigen(&mut mtm_data, &mut v_dof, &mut d_dof, EPNP_DOF, max_iter, 1e-10);
 
     // Eigenvector for smallest eigenvalue = null vector.
-    let min_idx = d12.iter()
+    let min_idx = d_dof.iter()
         .enumerate()
         .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map_or(11, |(i, _)| i);
+        .map_or(EPNP_DOF - 1, |(i, _)| i);
 
-    // Camera control points: [x,y,z] for each of 4 control points.
-    let mut c_cam = [[0.0_f32; 3]; 4];
-    for j in 0..4 {
+    // Camera control points: [x,y,z] for each of EPNP_CTRL_PTS control points.
+    let mut c_cam = [[0.0_f32; 3]; EPNP_CTRL_PTS];
+    for j in 0..EPNP_CTRL_PTS {
         for coord in 0..3 {
-            c_cam[j][coord] = v12[(j * 3 + coord) * 12 + min_idx];
+            c_cam[j][coord] = v_dof[(j * 3 + coord) * EPNP_DOF + min_idx];
         }
     }
 
     // Ensure positive depth (points in front of camera).
     let depth_sum: f32 = world_pts.iter().zip(alphas.iter()).map(|(_, alpha)| {
-        (0..4).map(|j| alpha[j] * c_cam[j][2]).sum::<f32>()
+        (0..EPNP_CTRL_PTS).map(|j| alpha[j] * c_cam[j][2]).sum::<f32>()
     }).sum();
     if depth_sum < 0.0 {
         for row in &mut c_cam {
@@ -164,25 +172,28 @@ fn epnp_solve(
 fn compute_control_points(
     pts: &[Point3D],
 ) -> ([f32; 3], [[f32; 3]; 3]) {
-    let n = pts.len() as f32;
-    let cx = pts.iter().map(|p| p.x).sum::<f32>() / n;
-    let cy = pts.iter().map(|p| p.y).sum::<f32>() / n;
-    let cz = pts.iter().map(|p| p.z).sum::<f32>() / n;
-    let centroid = [cx, cy, cz];
+    // Single-pass centroid; multiply by inv_n avoids three separate passes
+    // and replaces the per-component division with a single reciprocal.
+    let (mut sx, mut sy, mut sz) = (0.0_f32, 0.0, 0.0);
+    for p in pts { sx += p.x; sy += p.y; sz += p.z; }
+    let inv_n = 1.0 / pts.len() as f32;
+    let centroid = [sx * inv_n, sy * inv_n, sz * inv_n];
+    let (cx, cy, cz) = (centroid[0], centroid[1], centroid[2]);
 
-    // 3×3 covariance matrix.
+    // Symmetric 3×3 covariance matrix: compute upper triangle and mirror,
+    // halving the number of multiplications (6 instead of 9 per point).
     let mut cov = [0.0_f32; 9];
     for p in pts {
         let d = [p.x - cx, p.y - cy, p.z - cz];
         for i in 0..3 {
-            for j in 0..3 {
-                cov[i * 3 + j] += d[i] * d[j];
+            for j in i..3 {
+                let v = d[i] * d[j];
+                cov[i * 3 + j] += v;
+                if i != j { cov[j * 3 + i] += v; }
             }
         }
     }
-    for v in &mut cov {
-        *v /= n;
-    }
+    for v in &mut cov { *v *= inv_n; }
 
     let mut cov_copy = cov;
     let mut vecs = [0.0_f32; 9];
@@ -240,23 +251,23 @@ fn build_m_matrix(
     k: &CameraIntrinsics,
     n: usize,
 ) -> Result<Matrix, LevioError> {
-    let mut m_data = vec![0.0_f32; 2 * n * 12];
+    let mut m_data = vec![0.0_f32; 2 * n * EPNP_DOF];
     for i in 0..n {
         let uc = (f32::from(image_pts[i].x) - k.cx) / k.fx;
         let vc = (f32::from(image_pts[i].y) - k.cy) / k.fy;
-        for j in 0..4 {
+        for j in 0..EPNP_CTRL_PTS {
             let a = alphas[i][j];
-            // Row 2i:   [α 0 -α*uc] × 4 control points
-            m_data[(2 * i) * 12 + j * 3]     =  a;
-            m_data[(2 * i) * 12 + j * 3 + 1] =  0.0;
-            m_data[(2 * i) * 12 + j * 3 + 2] = -a * uc;
-            // Row 2i+1: [0 α -α*vc]
-            m_data[(2 * i + 1) * 12 + j * 3]     =  0.0;
-            m_data[(2 * i + 1) * 12 + j * 3 + 1] =  a;
-            m_data[(2 * i + 1) * 12 + j * 3 + 2] = -a * vc;
+            // Row 2i:   [α, 0, -α*uc] per control point
+            m_data[(2 * i) * EPNP_DOF + j * 3]     =  a;
+            m_data[(2 * i) * EPNP_DOF + j * 3 + 1] =  0.0;
+            m_data[(2 * i) * EPNP_DOF + j * 3 + 2] = -a * uc;
+            // Row 2i+1: [0, α, -α*vc]
+            m_data[(2 * i + 1) * EPNP_DOF + j * 3]     =  0.0;
+            m_data[(2 * i + 1) * EPNP_DOF + j * 3 + 1] =  a;
+            m_data[(2 * i + 1) * EPNP_DOF + j * 3 + 2] = -a * vc;
         }
     }
-    Matrix::from_slice(2 * n, 12, &m_data)
+    Matrix::from_slice(2 * n, EPNP_DOF, &m_data)
 }
 
 fn recover_pose_from_control_points(

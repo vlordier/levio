@@ -132,7 +132,7 @@ impl OrbDetector {
     fn fast_detect(&self, img: &ImageData) -> Vec<Point2D> {
         let w = usize::from(img.width);
         let h = usize::from(img.height);
-        let border = 18_usize; // ORB_PATCH_RADIUS + 3
+        let border = usize::from(config::ORB_FAST_DETECT_BORDER);
         let threshold = u16::from(config::FAST_THRESHOLD);
         let mut candidates = Vec::new();
 
@@ -156,7 +156,7 @@ impl OrbDetector {
                 }
 
                 // Full 16-pixel FAST-9 test.
-                if self.is_fast_corner(img, x, y, center, lo, hi) {
+                if self.is_fast_corner(img, x, y, lo, hi) {
                     candidates.push(Point2D::new(x as u16, y as u16));
                 }
             }
@@ -169,35 +169,23 @@ impl OrbDetector {
         img: &ImageData,
         x: usize,
         y: usize,
-        _center: u8,
         lo: u8,
         hi: u8,
     ) -> bool {
         let w = usize::from(img.width);
         let base = (y * w + x) as i32;
 
-        // Build a 1 = bright, -1 = dark, 0 = neither ring.
-        let ring: [i8; 16] = core::array::from_fn(|i| {
-            let p = img.pixels[(base + self.fast_linear_offsets[i]) as usize];
-            if p > hi { 1 } else if p < lo { -1 } else { 0 }
-        });
-
-        // Double the ring to avoid modulo in the consecutive-9 scan.
-        let mut r = [0_i8; 32];
-        r[..16].copy_from_slice(&ring);
-        r[16..].copy_from_slice(&ring);
-
-        for start in 0..16 {
-            let v = r[start];
-            if v != 0
-                && r[start+1]==v && r[start+2]==v && r[start+3]==v
-                && r[start+4]==v && r[start+5]==v && r[start+6]==v
-                && r[start+7]==v && r[start+8]==v
-            {
-                return true;
-            }
+        // Build bright/dark bitmasks for the 16-pixel Bresenham circle.
+        // One bit per pixel: set if pixel > hi (bright) or < lo (dark).
+        let mut bright = 0u16;
+        let mut dark = 0u16;
+        for (i, &off) in self.fast_linear_offsets.iter().enumerate() {
+            let p = img.pixels[(base + off) as usize];
+            if p > hi { bright |= 1 << i; }
+            else if p < lo { dark |= 1 << i; }
         }
-        false
+        // FAST-9: at least 9 consecutive set bits in the circular 16-bit ring.
+        has_9_consecutive(bright) || has_9_consecutive(dark)
     }
 
     // ── Harris scoring and patch-based selection ──────────────────────────────
@@ -246,6 +234,20 @@ impl OrbDetector {
     }
 }
 
+// ── FAST bitmask helper ────────────────────────────────────────────────────────
+
+/// Returns `true` if `mask` (16-bit circular ring) contains ≥ 9 consecutive set bits.
+///
+/// Duplicates the ring into the upper 16 bits of a `u32`, then ANDs 9 successive
+/// right-shifts: bit `i` survives only when bits `i..i+8` were all set.
+#[inline]
+fn has_9_consecutive(mask: u16) -> bool {
+    let m = u32::from(mask) | (u32::from(mask) << 16);
+    let run = m & (m >> 1) & (m >> 2) & (m >> 3) & (m >> 4)
+                & (m >> 5) & (m >> 6) & (m >> 7) & (m >> 8);
+    run & 0xFFFF != 0
+}
+
 // ── Harris response ────────────────────────────────────────────────────────────
 
 fn harris_response(img: &ImageData, x: usize, y: usize, w: usize, h: usize) -> i64 {
@@ -263,10 +265,11 @@ fn harris_response(img: &ImageData, x: usize, y: usize, w: usize, h: usize) -> i
         for dx in -(hb as i64)..=(hb as i64) {
             let cy = (y as i64 + dy) as usize;
             let cx = (x as i64 + dx) as usize;
+            // cx >= 1 and cy >= 1 are guaranteed by the border guard above.
             let ix = i32::from(img.pixels[cy * w + cx + 1])
-                - i32::from(img.pixels[cy * w + cx.saturating_sub(1)]);
+                - i32::from(img.pixels[cy * w + cx - 1]);
             let iy = i32::from(img.pixels[(cy + 1) * w + cx])
-                - i32::from(img.pixels[cy.saturating_sub(1) * w + cx]);
+                - i32::from(img.pixels[(cy - 1) * w + cx]);
             ixx += ix * ix;
             iyy += iy * iy;
             ixy += ix * iy;
@@ -334,12 +337,13 @@ fn gaussian_blur(img: &ImageData) -> ImageData {
 // ── BRIEF descriptor ──────────────────────────────────────────────────────────
 
 fn brief_descriptor(img: &ImageData, kp: &Point2D) -> OrbDescriptor {
-    // Keypoints originate from fast_detect which uses border = 18.
-    // Max BRIEF pattern offset is 13, so all accesses are guaranteed in-bounds.
+    // Keypoints originate from fast_detect which uses ORB_FAST_DETECT_BORDER = 18.
+    // BRIEF_MAX_OFFSET = 13, so all accesses are guaranteed in-bounds.
+    let bmo = usize::from(config::BRIEF_MAX_OFFSET);
     debug_assert!(
-        usize::from(kp.x) >= 13 && usize::from(kp.y) >= 13
-            && usize::from(kp.x) + 13 < usize::from(img.width)
-            && usize::from(kp.y) + 13 < usize::from(img.height),
+        usize::from(kp.x) >= bmo && usize::from(kp.y) >= bmo
+            && usize::from(kp.x) + bmo < usize::from(img.width)
+            && usize::from(kp.y) + bmo < usize::from(img.height),
         "keypoint too close to image border for BRIEF"
     );
 

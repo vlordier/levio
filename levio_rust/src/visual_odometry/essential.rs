@@ -89,7 +89,7 @@ pub fn estimate_essential_ransac(
         }
     }
 
-    best.ok_or(LevioError::RansacFailed { inliers: 0, needed: 8 })
+    best.ok_or(LevioError::RansacFailed { inliers: 0, needed: config::ESSENTIAL_SAMPLE_SIZE })
 }
 
 // ── 8-point algorithm ─────────────────────────────────────────────────────────

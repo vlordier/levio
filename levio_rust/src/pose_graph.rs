@@ -10,6 +10,7 @@ use crate::types::{OrbDescriptor, OrbFeatures, Point2D, Point3D, Pose};
 
 /// A 2-D observation of a 3-D world point in a specific keyframe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct Observation {
     /// Pixel coordinate of the observation.
     pub keypoint: Point2D,
@@ -88,7 +89,7 @@ impl PoseGraph {
         self.keyframe_obs_counts.push(0);
 
         // Store keypoints as "previous" for the next frame.
-        self.prev_wp_ids = vec![-1_i16; features.len()];
+        self.prev_wp_ids = vec![crate::types::NO_WP_ID; features.len()];
         self.stats.total_keyframes += 1;
         self.stats.total_frames += 1;
     }

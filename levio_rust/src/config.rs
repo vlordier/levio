@@ -72,9 +72,13 @@ pub const PATCH_SIZE: u16 = 8;
 pub const FEATURES_PER_PATCH: u16 = 4;
 
 /// ORB descriptor window radius (31×31 patch, radius 15).
-pub const ORB_PATCH_RADIUS: i16 = 15;
+pub const ORB_PATCH_RADIUS: u8 = 15;
 /// Harris corner-response computation block size (7×7).
-pub const HARRIS_BLOCK_SIZE: i16 = 7;
+pub const HARRIS_BLOCK_SIZE: u8 = 7;
+/// Pixel border kept clear during FAST detection (ORB_PATCH_RADIUS + 3).
+pub const ORB_FAST_DETECT_BORDER: u8 = ORB_PATCH_RADIUS + 3;
+/// Maximum absolute pixel offset appearing in the 256-pair BRIEF pattern.
+pub const BRIEF_MAX_OFFSET: u8 = 13;
 
 // ── Feature Matching ──────────────────────────────────────────────────────────
 
@@ -100,6 +104,10 @@ pub const MAX_OBSERVATIONS: u32 = 200 * 12;
 pub const EPNP_ITERS: u16 = 64;
 /// Number of RANSAC iterations for essential matrix estimation.
 pub const ESSENTIAL_ITERS: u16 = 640;
+/// Number of point correspondences sampled per EPnP hypothesis.
+pub const EPNP_SAMPLE_SIZE: usize = 6;
+/// Number of point correspondences sampled per 8-point essential-matrix hypothesis.
+pub const ESSENTIAL_SAMPLE_SIZE: usize = 8;
 
 // ── Visual Odometry Thresholds ────────────────────────────────────────────────
 
@@ -130,6 +138,10 @@ pub const UPDATE_WEIGHT: f32 = 1.0;
 pub const HUBER_DELTA: f32 = 1.0;
 /// Levenberg–Marquardt damping factor.
 pub const LM_DAMPING: f32 = 1e-4;
+/// Maximum Gauss-Newton / LM iterations per optimisation call.
+pub const OPTIMIZER_MAX_ITERS: u32 = 8;
+/// Update-vector norm below which the optimizer is considered converged.
+pub const OPTIMIZER_CONVERGENCE_THRESHOLD: f32 = 1e-6;
 
 // ── IMU Noise Parameters ──────────────────────────────────────────────────────
 
@@ -162,6 +174,8 @@ pub const GRAVITY_INIT_Z: f32 = 3.362_4;
 
 /// Maximum iterations for Jacobi SVD.
 pub const SVD_MAX_ITER_JACOBI: u32 = 10;
+/// Per-dimension iteration multiplier used to scale Jacobi SVD max-iterations.
+pub const SVD_JACOBI_N_FACTOR: usize = 20;
 /// Convergence tolerance for Jacobi SVD off-diagonal elements.
 pub const SVD_TOL_JACOBI: f32 = 1e-12;
 /// Maximum iterations for the inverse power method.

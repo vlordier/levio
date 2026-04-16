@@ -6,6 +6,7 @@ use crate::config;
 
 /// Integer 2-D pixel coordinate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(C)]
 pub struct Point2D {
     /// Horizontal pixel coordinate.
     pub x: u16,
@@ -24,6 +25,7 @@ impl Point2D {
 
 /// Sub-pixel-precision 2-D point in image coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
 pub struct Point2Df {
     /// Horizontal coordinate.
     pub x: f32,
@@ -42,6 +44,7 @@ impl Point2Df {
 
 /// 3-D point in Cartesian coordinates (float).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
 pub struct Point3D {
     /// X coordinate.
     pub x: f32,
@@ -81,6 +84,7 @@ impl Point3D {
 
 /// A single IMU sample with timestamp and 3-D inertial measurements.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
 pub struct ImuMeasurement {
     /// Sample timestamp (seconds).
     pub timestamp: f32,
@@ -122,6 +126,7 @@ impl OrbFeatures {
 
 /// A match between a feature in one frame and a feature in another frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct FeatureMatch {
     /// Index into the first frame's keypoint list.
     pub feat_idx0: u16,
@@ -188,6 +193,7 @@ pub const fn identity_pose() -> Pose {
 
 /// Pinhole camera intrinsic parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
 pub struct CameraIntrinsics {
     /// Focal length x (pixels).
     pub fx: f32,
@@ -241,8 +247,12 @@ impl Default for CameraIntrinsics {
 
 // ── IMU Bias ──────────────────────────────────────────────────────────────────
 
+/// Sentinel `i16` value stored in `prev_wp_ids` to indicate no world-point association.
+pub const NO_WP_ID: i16 = -1;
+
 /// Accelerometer and gyroscope bias estimates.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
 pub struct ImuBias {
     /// Accelerometer bias (m/s²).
     pub acc: Point3D,

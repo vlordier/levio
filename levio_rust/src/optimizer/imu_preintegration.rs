@@ -88,6 +88,7 @@ pub fn skew(v: [f32; 3]) -> [f32; 9] {
 
 /// A preintegrated IMU factor between two keyframes.
 #[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
 pub struct ImuFactor {
     /// Integrated time interval (s).
     pub dt: f32,
@@ -101,6 +102,7 @@ pub struct ImuFactor {
 
 /// Extended factor including first-order bias-correction Jacobians.
 #[derive(Debug, Clone)]
+#[repr(C)]
 pub struct ImuFactorWithBias {
     /// Core preintegrated factor.
     pub base: ImuFactor,
