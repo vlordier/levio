@@ -216,17 +216,18 @@ impl ImuPreintegrator {
         let ba = [self.bias.acc.x, self.bias.acc.y, self.bias.acc.z];
 
         // Trapezoidal midpoint for gyroscope (bias-corrected).
+        // 0.5*(a+b) - bias ≡ 0.5*((a-bias)+(b-bias)) but with one fewer subtraction per axis.
         let omega = [
-            0.5 * ((prev.gyro.x - bg[0]) + (meas.gyro.x - bg[0])),
-            0.5 * ((prev.gyro.y - bg[1]) + (meas.gyro.y - bg[1])),
-            0.5 * ((prev.gyro.z - bg[2]) + (meas.gyro.z - bg[2])),
+            0.5 * (prev.gyro.x + meas.gyro.x) - bg[0],
+            0.5 * (prev.gyro.y + meas.gyro.y) - bg[1],
+            0.5 * (prev.gyro.z + meas.gyro.z) - bg[2],
         ];
 
         // Trapezoidal midpoint for accelerometer (bias-corrected).
         let acc = [
-            0.5 * ((prev.acc.x - ba[0]) + (meas.acc.x - ba[0])),
-            0.5 * ((prev.acc.y - ba[1]) + (meas.acc.y - ba[1])),
-            0.5 * ((prev.acc.z - ba[2]) + (meas.acc.z - ba[2])),
+            0.5 * (prev.acc.x + meas.acc.x) - ba[0],
+            0.5 * (prev.acc.y + meas.acc.y) - ba[1],
+            0.5 * (prev.acc.z + meas.acc.z) - ba[2],
         ];
 
         let omega_dt = [omega[0] * dt, omega[1] * dt, omega[2] * dt];

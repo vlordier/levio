@@ -260,6 +260,7 @@ impl Matrix {
         self.ata_inner()
     }
 
+    #[inline]
     fn ata_inner(&self) -> Vec<f32> {
         let m = self.nrows();
         let n = self.ncols();

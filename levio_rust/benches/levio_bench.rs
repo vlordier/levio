@@ -13,7 +13,7 @@ use levio::{
         svd,
     },
     optimizer::imu_preintegration::{exp_so3, ImuPreintegrator},
-    types::{CameraIntrinsics, ImageData, ImuBias, ImuMeasurement, Point3D},
+    types::{ImageData, ImuBias, ImuMeasurement, Point3D},
 };
 
 // ── Matrix benchmarks ─────────────────────────────────────────────────────────

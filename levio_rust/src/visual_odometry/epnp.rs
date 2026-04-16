@@ -7,7 +7,7 @@
 use crate::config;
 use crate::error::LevioError;
 use crate::linalg::matrix::Matrix;
-use crate::linalg::{solver, svd};
+use crate::linalg::svd;
 use crate::types::{CameraIntrinsics, FeatureMatch, OrbFeatures, Point2D, Point3D, Pose};
 
 /// Pose estimate returned by the EPnP RANSAC solver.
@@ -72,9 +72,8 @@ pub fn ransac_epnp(
             .collect();
         let inliers = mask.iter().filter(|&&b| b).count();
 
-        let err = mean_reprojection_error(world_pts, image_pts, &pose, k, &mask);
-
         if best.as_ref().is_none_or(|b| inliers > b.inlier_count) {
+            let err = mean_reprojection_error(world_pts, image_pts, &pose, k, &mask);
             best = Some(EpnpResult { pose, reprojection_error: err, inlier_count: inliers, inlier_mask: mask });
         }
     }
@@ -213,25 +212,24 @@ fn compute_barycentrics(
     ctrl: &[[f32; 3]; 3],
 ) -> Result<Vec<[f32; 4]>, LevioError> {
     // Matrix of control axes (3×3): columns are ctrl[0], ctrl[1], ctrl[2].
-    let mut dc = [0.0_f32; 9];
-    for j in 0..3 {
-        dc[j]     = ctrl[j][0];
-        dc[3 + j] = ctrl[j][1];
-        dc[6 + j] = ctrl[j][2];
-    }
+    // Invert once and apply to every point RHS, saving n-1 Gaussian eliminations.
+    let dc = [
+        ctrl[0][0], ctrl[1][0], ctrl[2][0],
+        ctrl[0][1], ctrl[1][1], ctrl[2][1],
+        ctrl[0][2], ctrl[1][2], ctrl[2][2],
+    ];
+    let dc_inv = mat3_inv_arr(&dc).ok_or(LevioError::SingularMatrix)?;
 
     let mut alphas = Vec::with_capacity(pts.len());
     for p in pts {
         let rhs = [p.x - centroid[0], p.y - centroid[1], p.z - centroid[2]];
-        let mut dc_copy = dc;
-        let mut alpha_inner = [0.0_f32; 3];
-        solver::solve_linear_gaussian(&mut dc_copy, &rhs, &mut alpha_inner, 3)?;
-        alphas.push([
-            1.0 - alpha_inner[0] - alpha_inner[1] - alpha_inner[2],
-            alpha_inner[0],
-            alpha_inner[1],
-            alpha_inner[2],
-        ]);
+        // alpha_inner = dc_inv * rhs  (9 muls + 6 adds, no allocation)
+        let a = [
+            dc_inv[0]*rhs[0] + dc_inv[1]*rhs[1] + dc_inv[2]*rhs[2],
+            dc_inv[3]*rhs[0] + dc_inv[4]*rhs[1] + dc_inv[5]*rhs[2],
+            dc_inv[6]*rhs[0] + dc_inv[7]*rhs[1] + dc_inv[8]*rhs[2],
+        ];
+        alphas.push([1.0 - a[0] - a[1] - a[2], a[0], a[1], a[2]]);
     }
     Ok(alphas)
 }
@@ -340,18 +338,15 @@ fn mean_reprojection_error(
     k: &CameraIntrinsics,
     mask: &[bool],
 ) -> f32 {
-    let inlier_errors: Vec<f32> = world_pts
-        .iter()
-        .zip(image_pts.iter())
-        .zip(mask.iter())
-        .filter(|(_, &inlier)| inlier)
-        .map(|((wp, ip), _)| reprojection_error_sq(wp, ip, pose, k).sqrt())
-        .collect();
-
-    if inlier_errors.is_empty() {
-        return f32::MAX;
+    let mut sum = 0.0_f32;
+    let mut count = 0_usize;
+    for ((wp, ip), &inlier) in world_pts.iter().zip(image_pts.iter()).zip(mask.iter()) {
+        if inlier {
+            sum += reprojection_error_sq(wp, ip, pose, k).sqrt();
+            count += 1;
+        }
     }
-    inlier_errors.iter().sum::<f32>() / inlier_errors.len() as f32
+    if count == 0 { f32::MAX } else { sum / count as f32 }
 }
 
 // ── Convenience wrapper using feature matches ─────────────────────────────────
@@ -386,6 +381,26 @@ pub fn ransac_epnp_from_matches(
         i2d.push(query.keypoints[qi]);
     }
     ransac_epnp(&w3d, &i2d, k, config::EPNP_ITERS, 42)
+}
+
+// ── Small math helpers ────────────────────────────────────────────────────────
+
+/// Inverts a 3×3 row-major matrix using the cofactor formula.
+///
+/// Returns `None` if the determinant is below [`crate::config::NUMERICAL_ZERO_THRESHOLD`].
+fn mat3_inv_arr(m: &[f32; 9]) -> Option<[f32; 9]> {
+    let det = m[0] * (m[4]*m[8] - m[5]*m[7])
+            - m[1] * (m[3]*m[8] - m[5]*m[6])
+            + m[2] * (m[3]*m[7] - m[4]*m[6]);
+    if det.abs() < crate::config::NUMERICAL_ZERO_THRESHOLD {
+        return None;
+    }
+    let id = 1.0 / det;
+    Some([
+        (m[4]*m[8] - m[5]*m[7]) * id,  (m[2]*m[7] - m[1]*m[8]) * id,  (m[1]*m[5] - m[2]*m[4]) * id,
+        (m[5]*m[6] - m[3]*m[8]) * id,  (m[0]*m[8] - m[2]*m[6]) * id,  (m[2]*m[3] - m[0]*m[5]) * id,
+        (m[3]*m[7] - m[4]*m[6]) * id,  (m[1]*m[6] - m[0]*m[7]) * id,  (m[0]*m[4] - m[1]*m[3]) * id,
+    ])
 }
 
 use super::SimpleRng;
