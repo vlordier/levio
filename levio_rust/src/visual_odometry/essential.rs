@@ -58,38 +58,58 @@ pub fn estimate_essential_ransac(
         .map(|m| k.normalise(train.keypoints[usize::from(m.feat_idx1)]))
         .collect();
 
-    let mut best: Option<EssentialResult> = None;
     let mut rng = SimpleRng::new(rng_seed);
     let threshold_sq = (config::SAMPSON_PIXEL_THRESHOLD / k.fx).powi(2);
 
+    // Pre-allocate all per-iteration buffers once to avoid heap churn in the
+    // hot RANSAC loop (640 iters × 2 Vecs = 1280+ allocations eliminated).
+    let mut pool: Vec<usize> = (0..n).collect();
+    let mut mask      = vec![false; n];
+    let mut best_mask = vec![false; n];
+    let mut best_r = [0.0_f32; 9];
+    let mut best_t = [0.0_f32; 3];
+    let mut best_inliers = 0_usize;
+    let mut found_any = false;
+
     for _ in 0..config::ESSENTIAL_ITERS {
-        // Sample 8 correspondences (without replacement).
-        let sample = sample_8(&mut rng, n);
+        // Fisher-Yates partial shuffle into a fixed-size sample array.
+        for (i, v) in pool.iter_mut().enumerate() { *v = i; }
+        let mut sample = [0_usize; config::ESSENTIAL_SAMPLE_SIZE];
+        for (slot, s) in sample.iter_mut().enumerate() {
+            let remaining = n - slot;
+            let idx = slot + rng.next_usize() % remaining;
+            pool.swap(slot, idx);
+            *s = pool[slot];
+        }
 
         let e = match eight_point(&pts1, &pts2, &sample) {
             Ok(e) => e,
             Err(_) => continue,
         };
 
-        // Score hypothesis: extract E to a flat array once so the per-match
-        // evaluation avoids 18 individual get_raw calls.
+        // Score hypothesis: fill mask in-place, avoiding a per-iteration Vec allocation.
         let e_arr = mat3_to_arr(&e);
-        let mask: Vec<bool> = pts1
-            .iter()
-            .zip(pts2.iter())
-            .map(|(p1, p2)| sampson_distance_sq(&e_arr, p1, p2) < threshold_sq)
-            .collect();
+        for ((m, p1), p2) in mask.iter_mut().zip(pts1.iter()).zip(pts2.iter()) {
+            *m = sampson_distance_sq(&e_arr, p1, p2) < threshold_sq;
+        }
         let inliers = mask.iter().filter(|&&b| b).count();
 
-        if best.as_ref().is_none_or(|b| inliers > b.inlier_count) {
-            // Recover R, t from E using the inlier set.
+        if !found_any || inliers > best_inliers {
             if let Ok((r, t)) = recover_rt(&e, &pts1, &pts2, &mask) {
-                best = Some(EssentialResult { r, t, inlier_count: inliers, inlier_mask: mask });
+                best_inliers = inliers;
+                best_r = r;
+                best_t = t;
+                best_mask.copy_from_slice(&mask);
+                found_any = true;
             }
         }
     }
 
-    best.ok_or(LevioError::RansacFailed { inliers: 0, needed: config::ESSENTIAL_SAMPLE_SIZE })
+    if found_any {
+        Ok(EssentialResult { r: best_r, t: best_t, inlier_count: best_inliers, inlier_mask: best_mask })
+    } else {
+        Err(LevioError::RansacFailed { inliers: 0, needed: config::ESSENTIAL_SAMPLE_SIZE })
+    }
 }
 
 // ── 8-point algorithm ─────────────────────────────────────────────────────────
@@ -266,16 +286,6 @@ fn det3(m: &[f32; 9]) -> f32 {
     m[0] * (m[4] * m[8] - m[5] * m[7])
     - m[1] * (m[3] * m[8] - m[5] * m[6])
     + m[2] * (m[3] * m[7] - m[4] * m[6])
-}
-
-fn sample_8(rng: &mut SimpleRng, n: usize) -> [usize; 8] {
-    let mut pool: Vec<usize> = (0..n).collect();
-    let mut out = [0_usize; 8];
-    for slot in &mut out {
-        let idx = rng.next_usize() % pool.len();
-        *slot = pool.swap_remove(idx);
-    }
-    out
 }
 
 use super::SimpleRng;

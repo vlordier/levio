@@ -36,9 +36,9 @@ pub fn solve_linear_gaussian(
     }
 
     // Stack buffer covers all VIO use cases (n=3); heap fallback for larger n.
-    let mut rhs_buf = [0.0_f32; 16];
+    let mut rhs_buf = [0.0_f32; config::GAUSSIAN_STACK_SOLVE_N];
     let mut rhs_heap;
-    let rhs: &mut [f32] = if n <= 16 {
+    let rhs: &mut [f32] = if n <= config::GAUSSIAN_STACK_SOLVE_N {
         rhs_buf[..n].copy_from_slice(b);
         &mut rhs_buf[..n]
     } else {

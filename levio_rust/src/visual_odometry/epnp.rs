@@ -56,48 +56,75 @@ pub fn ransac_epnp(
         });
     }
 
-    let mut best: Option<EpnpResult> = None;
     let mut rng = SimpleRng::new(rng_seed);
     let thresh_sq = config::EPNP_INLIER_THRESHOLD_SQ;
 
+    // Pre-allocate all per-iteration buffers once to avoid heap churn in the
+    // hot RANSAC loop (64 iters × 3 Vecs = 192+ allocations eliminated).
+    let mut pool: Vec<usize> = (0..n).collect();
+    let mut s_world = Vec::with_capacity(config::EPNP_SAMPLE_SIZE);
+    let mut s_img   = Vec::with_capacity(config::EPNP_SAMPLE_SIZE);
+    let mut mask      = vec![false; n];
+    let mut best_mask = vec![false; n];
+    let mut best_pose = crate::types::identity_pose();
+    let mut best_err  = f32::MAX;
+    let mut best_inliers = 0_usize;
+    let mut found_any = false;
+
     for _ in 0..iters {
-        // Sample 6 correspondences.
-        let sample = sample_k(&mut rng, n, config::EPNP_SAMPLE_SIZE);
-        let s_world: Vec<Point3D> = sample.iter().map(|&i| world_pts[i]).collect();
-        let s_img: Vec<Point2D> = sample.iter().map(|&i| image_pts[i]).collect();
+        // Fisher-Yates partial shuffle: reset pool then shuffle first EPNP_SAMPLE_SIZE slots.
+        for (i, v) in pool.iter_mut().enumerate() { *v = i; }
+        for slot in 0..config::EPNP_SAMPLE_SIZE {
+            let remaining = n - slot;
+            let idx = slot + rng.next_usize() % remaining;
+            pool.swap(slot, idx);
+        }
+
+        s_world.clear();
+        s_world.extend(pool[..config::EPNP_SAMPLE_SIZE].iter().map(|&i| world_pts[i]));
+        s_img.clear();
+        s_img.extend(pool[..config::EPNP_SAMPLE_SIZE].iter().map(|&i| image_pts[i]));
 
         let pose = match epnp_solve(&s_world, &s_img, k) {
             Ok(p) => p,
             Err(_) => continue,
         };
 
-        // Score: count inliers.
-        let mask: Vec<bool> = world_pts
-            .iter()
-            .zip(image_pts.iter())
-            .map(|(wp, ip)| reprojection_error_sq(wp, ip, &pose, k) < thresh_sq)
-            .collect();
+        // Score: fill mask in-place.
+        for ((m, wp), ip) in mask.iter_mut().zip(world_pts.iter()).zip(image_pts.iter()) {
+            *m = reprojection_error_sq(wp, ip, &pose, k) < thresh_sq;
+        }
         let inliers = mask.iter().filter(|&&b| b).count();
 
-        if best.as_ref().is_none_or(|b| inliers > b.inlier_count) {
-            let err = mean_reprojection_error(world_pts, image_pts, &pose, k, &mask);
-            best = Some(EpnpResult { pose, reprojection_error: err, inlier_count: inliers, inlier_mask: mask });
+        if !found_any || inliers > best_inliers {
+            best_inliers = inliers;
+            best_pose    = pose;
+            best_err     = mean_reprojection_error(world_pts, image_pts, &pose, k, &mask);
+            best_mask.copy_from_slice(&mask);
+            found_any = true;
         }
     }
 
-    let result = best.ok_or(LevioError::RansacFailed {
-        inliers: 0,
-        needed: usize::from(config::MIN_MATCHES_EPNP),
-    })?;
-
-    if result.inlier_count < usize::from(config::MIN_MATCHES_EPNP) {
+    if !found_any {
         return Err(LevioError::RansacFailed {
-            inliers: result.inlier_count,
+            inliers: 0,
             needed: usize::from(config::MIN_MATCHES_EPNP),
         });
     }
 
-    Ok(result)
+    if best_inliers < usize::from(config::MIN_MATCHES_EPNP) {
+        return Err(LevioError::RansacFailed {
+            inliers: best_inliers,
+            needed: usize::from(config::MIN_MATCHES_EPNP),
+        });
+    }
+
+    Ok(EpnpResult {
+        pose: best_pose,
+        reprojection_error: best_err,
+        inlier_count: best_inliers,
+        inlier_mask: best_mask,
+    })
 }
 
 // ── Core EPnP solver ──────────────────────────────────────────────────────────
@@ -416,16 +443,6 @@ fn mat3_inv_arr(m: &[f32; 9]) -> Option<[f32; 9]> {
 }
 
 use super::SimpleRng;
-
-fn sample_k(rng: &mut SimpleRng, n: usize, k: usize) -> Vec<usize> {
-    let mut pool: Vec<usize> = (0..n).collect();
-    let mut out = Vec::with_capacity(k);
-    for _ in 0..k {
-        let idx = rng.next_usize() % pool.len();
-        out.push(pool.swap_remove(idx));
-    }
-    out
-}
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 

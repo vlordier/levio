@@ -96,8 +96,8 @@ pub struct ImuMeasurement {
 
 // ── ORB Feature Types ─────────────────────────────────────────────────────────
 
-/// 256-bit ORB/BRIEF descriptor packed as eight `u32` words (big-endian bit order).
-pub type OrbDescriptor = [u32; 8];
+/// 256-bit ORB/BRIEF descriptor packed as [`config::ORB_DESCRIPTOR_WORDS`] `u32` words.
+pub type OrbDescriptor = [u32; config::ORB_DESCRIPTOR_WORDS];
 
 /// A set of ORB keypoints and their descriptors for a single frame.
 #[derive(Debug, Clone, Default)]

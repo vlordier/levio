@@ -198,3 +198,13 @@ pub const TOL_INV_POWER: f32 = 1e-10;
 pub const NUMERICAL_ZERO_THRESHOLD: f32 = 1e-12;
 /// Squared vector norms below this threshold indicate the zero vector.
 pub const VECTOR_ZERO_NORM_THRESHOLD: f32 = 1e-26;
+
+// ── Descriptor Layout ──────────────────────────────────────────────────────────
+
+/// Number of `u32` words in a 256-bit ORB/BRIEF descriptor (256 / 32 = 8).
+pub const ORB_DESCRIPTOR_WORDS: usize = 8;
+
+// ── Solver Stack Budget ────────────────────────────────────────────────────────
+
+/// Maximum `n` for which `solve_linear_gaussian` uses a stack buffer instead of heap.
+pub const GAUSSIAN_STACK_SOLVE_N: usize = 16;

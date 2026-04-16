@@ -193,40 +193,45 @@ impl OrbDetector {
     fn harris_select(&self, img: &ImageData, candidates: Vec<Point2D>) -> Vec<Point2D> {
         let w = usize::from(img.width);
         let h = usize::from(img.height);
-
-        // Score each candidate.
-        let mut scored: Vec<(Point2D, i64)> = candidates
-            .into_iter()
-            .map(|kp| {
-                let score = harris_response(img, usize::from(kp.x), usize::from(kp.y), w, h);
-                (kp, score)
-            })
-            .filter(|&(_, s)| s >= i64::from(config::HARRIS_THRESHOLD))
-            .collect();
-
-        // Spatial patch selection: divide into PATCH_SIZE × PATCH_SIZE bins.
         let patch = usize::from(config::PATCH_SIZE);
         let fpp = usize::from(config::FEATURES_PER_PATCH);
         let cols = usize::from(img.width).div_ceil(patch);
-        let rows = usize::from(img.height).div_ceil(patch);
-        let n_bins = cols * rows;
+        let max_kp = usize::from(config::MAX_KEYPOINTS);
 
-        let mut bins: Vec<Vec<(Point2D, i64)>> = vec![Vec::new(); n_bins];
-        for (kp, score) in scored.drain(..) {
-            let bx = usize::from(kp.x) / patch;
-            let by = usize::from(kp.y) / patch;
-            let bin = by * cols + bx;
-            if bin < n_bins {
-                bins[bin].push((kp, score));
+        // Score, threshold and annotate with bin index in a single pass.
+        // Flat Vec avoids the ~n_bins inner-Vec heap allocations of the previous approach.
+        let mut scored: Vec<(Point2D, i64, usize)> = candidates
+            .into_iter()
+            .filter_map(|kp| {
+                let score = harris_response(img, usize::from(kp.x), usize::from(kp.y), w, h);
+                if score >= i64::from(config::HARRIS_THRESHOLD) {
+                    let bin = usize::from(kp.y) / patch * cols + usize::from(kp.x) / patch;
+                    Some((kp, score, bin))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Sort by (bin asc, score desc) so per-bin groups are contiguous, best-first.
+        scored.sort_unstable_by(|(_, sa, ba), (_, sb, bb)| {
+            ba.cmp(bb).then_with(|| sb.cmp(sa))
+        });
+
+        // Linear pass: take up to `fpp` keypoints per bin.
+        let mut selected = Vec::with_capacity(max_kp);
+        let mut current_bin = usize::MAX;
+        let mut bin_count = 0_usize;
+        for (kp, _, bin) in scored {
+            if bin != current_bin {
+                current_bin = bin;
+                bin_count = 0;
             }
-        }
-
-        let mut selected = Vec::with_capacity(usize::from(config::MAX_KEYPOINTS));
-        for bin in &mut bins {
-            bin.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-            for &(kp, _) in bin.iter().take(fpp) {
-                if selected.len() < usize::from(config::MAX_KEYPOINTS) {
-                    selected.push(kp);
+            if bin_count < fpp {
+                selected.push(kp);
+                bin_count += 1;
+                if selected.len() >= max_kp {
+                    break;
                 }
             }
         }
@@ -350,7 +355,9 @@ fn brief_descriptor(img: &ImageData, kp: &Point2D) -> OrbDescriptor {
     let w = usize::from(img.width);
     let cx = usize::from(kp.x);
     let cy = usize::from(kp.y);
-    let mut desc = [0_u32; 8];
+    let mut desc = [0_u32; config::ORB_DESCRIPTOR_WORDS];
+    // u32::BITS == 32; dividing by it gives the word index, modulo gives the bit index.
+    let bits_per_word = u32::BITS as usize;
 
     for (bit_idx, &(x1, y1, x2, y2)) in BRIEF_PATTERN.iter().enumerate() {
         let py1 = (cy as i32 + i32::from(y1)) as usize;
@@ -359,10 +366,21 @@ fn brief_descriptor(img: &ImageData, kp: &Point2D) -> OrbDescriptor {
         let px2 = (cx as i32 + i32::from(x2)) as usize;
 
         if img.pixels[py1 * w + px1] < img.pixels[py2 * w + px2] {
-            desc[bit_idx >> 5] |= 1 << (bit_idx & 31);
+            desc[bit_idx / bits_per_word] |= 1 << (bit_idx % bits_per_word);
         }
     }
     desc
+}
+
+// ── Trait impls ───────────────────────────────────────────────────────────────
+
+impl super::FeatureDetector for OrbDetector {
+    type Features = crate::types::OrbFeatures;
+
+    #[inline]
+    fn detect(&self, img: &ImageData) -> Result<Self::Features, crate::error::LevioError> {
+        OrbDetector::detect(self, img)
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -407,5 +425,73 @@ mod tests {
         let d = brief_descriptor(&img, &kp);
         let nonzero = d.iter().any(|&w| w != 0);
         assert!(nonzero, "descriptor should have non-zero bits on a textured image");
+    }
+
+    #[test]
+    fn descriptor_has_correct_word_count() {
+        let img = make_checkerboard(config::IMG_WIDTH, config::IMG_HEIGHT);
+        let kp = Point2D::new(80, 60);
+        let d = brief_descriptor(&img, &kp);
+        assert_eq!(d.len(), config::ORB_DESCRIPTOR_WORDS);
+    }
+
+    // ── Trait impl tests ──────────────────────────────────────────────────────
+
+    #[test]
+    fn feature_detector_trait_matches_inherent() {
+        use crate::features::FeatureDetector;
+        let img = make_checkerboard(config::IMG_WIDTH, config::IMG_HEIGHT);
+        let det = OrbDetector::new(config::IMG_WIDTH);
+
+        // Call through the trait.
+        let via_trait = <OrbDetector as FeatureDetector>::detect(&det, &img).unwrap();
+        // Call through the inherent method.
+        let via_inherent = det.detect(&img).unwrap();
+
+        assert_eq!(via_trait.keypoints.len(), via_inherent.keypoints.len());
+        assert_eq!(via_trait.descriptors.len(), via_inherent.descriptors.len());
+    }
+
+    #[test]
+    fn feature_detector_static_dispatch() {
+        use crate::features::FeatureDetector;
+        use crate::types::OrbFeatures;
+
+        fn run_detector<D: FeatureDetector<Features = OrbFeatures>>(
+            d: &D,
+            img: &ImageData,
+        ) -> OrbFeatures {
+            d.detect(img).expect("detection should succeed")
+        }
+
+        let img = make_checkerboard(config::IMG_WIDTH, config::IMG_HEIGHT);
+        let det = OrbDetector::new(config::IMG_WIDTH);
+        let feats = run_detector(&det, &img);
+        assert_eq!(feats.keypoints.len(), feats.descriptors.len());
+    }
+
+    #[test]
+    fn harris_select_flat_sort_respects_features_per_patch() {
+        // Ensure no bin produces more than FEATURES_PER_PATCH keypoints.
+        let img = make_checkerboard(config::IMG_WIDTH, config::IMG_HEIGHT);
+        let det = OrbDetector::new(config::IMG_WIDTH);
+        let feats = det.detect(&img).unwrap();
+
+        let patch = usize::from(config::PATCH_SIZE);
+        let fpp = usize::from(config::FEATURES_PER_PATCH);
+        let cols = usize::from(config::IMG_WIDTH).div_ceil(patch);
+
+        // Count per bin.
+        let mut bin_counts = std::collections::HashMap::new();
+        for kp in &feats.keypoints {
+            let bin = usize::from(kp.y) / patch * cols + usize::from(kp.x) / patch;
+            *bin_counts.entry(bin).or_insert(0_usize) += 1;
+        }
+        for (&bin, &count) in &bin_counts {
+            assert!(
+                count <= fpp,
+                "bin {bin} has {count} features, max allowed is {fpp}"
+            );
+        }
     }
 }

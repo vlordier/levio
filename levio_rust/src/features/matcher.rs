@@ -43,22 +43,23 @@ impl BfMatcher {
         Self
     }
 
-    /// Matches `query` features against `train` features.
+    /// Matches `query` features against `train` features, appending results into `out`.
+    ///
+    /// Realtime-safe: no heap allocation when `out` has sufficient capacity.
+    /// The caller should clear `out` before calling if fresh results are desired.
     ///
     /// Applies two filters:
     /// 1. **Hamming threshold**: only matches with distance ≤ [`config::HAMMING_THRESHOLD`]
     ///    are accepted.
     /// 2. **Flow constraint**: if `max_flow` is `Some(limit)`, the Euclidean pixel
     ///    distance between the matched keypoints must be ≤ `limit`.
-    #[must_use]
-    pub fn match_features(
+    pub fn match_features_into(
         &self,
         query: &OrbFeatures,
         train: &OrbFeatures,
         max_flow: Option<u16>,
-    ) -> Vec<FeatureMatch> {
-        let mut matches = Vec::new();
-
+        out: &mut Vec<FeatureMatch>,
+    ) {
         for (qi, (q_desc, q_kp)) in query.descriptors.iter().zip(query.keypoints.iter()).enumerate() {
             let mut best_dist = u32::from(config::HAMMING_THRESHOLD) + 1;
             let mut best_idx: Option<usize> = None;
@@ -85,14 +86,28 @@ impl BfMatcher {
             if let Some(ti) = best_idx {
                 debug_assert!(u16::try_from(qi).is_ok(), "query index exceeds u16::MAX");
                 debug_assert!(u16::try_from(ti).is_ok(), "train index exceeds u16::MAX");
-                matches.push(FeatureMatch {
+                out.push(FeatureMatch {
                     feat_idx0: qi as u16,
                     feat_idx1: ti as u16,
                     score: best_dist.min(u32::from(u8::MAX)) as u8,
                 });
             }
         }
-        matches
+    }
+
+    /// Matches `query` features against `train` features, returning a fresh `Vec`.
+    ///
+    /// Convenience wrapper around [`BfMatcher::match_features_into`].
+    #[must_use]
+    pub fn match_features(
+        &self,
+        query: &OrbFeatures,
+        train: &OrbFeatures,
+        max_flow: Option<u16>,
+    ) -> Vec<FeatureMatch> {
+        let mut out = Vec::new();
+        self.match_features_into(query, train, max_flow, &mut out);
+        out
     }
 
     /// Cross-checks matches: keeps only pairs where `query→train` and
@@ -116,6 +131,33 @@ impl BfMatcher {
             .into_iter()
             .filter(|m| reverse[usize::from(m.feat_idx1)] == Some(m.feat_idx0))
             .collect()
+    }
+}
+
+// ── Trait impls ───────────────────────────────────────────────────────────────
+
+impl super::DescriptorMatcher for BfMatcher {
+    type Features = OrbFeatures;
+
+    #[inline]
+    fn match_features(
+        &self,
+        query: &OrbFeatures,
+        train: &OrbFeatures,
+        max_flow: Option<u16>,
+    ) -> Vec<FeatureMatch> {
+        BfMatcher::match_features(self, query, train, max_flow)
+    }
+
+    #[inline]
+    fn match_features_into(
+        &self,
+        query: &OrbFeatures,
+        train: &OrbFeatures,
+        max_flow: Option<u16>,
+        out: &mut Vec<FeatureMatch>,
+    ) {
+        BfMatcher::match_features_into(self, query, train, max_flow, out);
     }
 }
 
@@ -203,5 +245,69 @@ mod tests {
         let matcher = BfMatcher::new();
         let matches = matcher.match_cross_check(&q, &t);
         assert_eq!(matches.len(), 2);
+    }
+
+    // ── Trait impl tests ──────────────────────────────────────────────────────
+
+    #[test]
+    fn match_features_into_equals_match_features() {
+        let d0: OrbDescriptor = [0x1111_1111; 8];
+        let d1: OrbDescriptor = [0x2222_2222; 8];
+        let q = make_features(&[(10, 10), (20, 20)], &[d0, d1]);
+        let t = make_features(&[(12, 12), (22, 22)], &[d0, d1]);
+        let matcher = BfMatcher::new();
+
+        let via_fn = matcher.match_features(&q, &t, None);
+
+        let mut buf = Vec::with_capacity(4);
+        matcher.match_features_into(&q, &t, None, &mut buf);
+
+        assert_eq!(via_fn.len(), buf.len());
+        for (a, b) in via_fn.iter().zip(buf.iter()) {
+            assert_eq!(a.feat_idx0, b.feat_idx0);
+            assert_eq!(a.feat_idx1, b.feat_idx1);
+            assert_eq!(a.score, b.score);
+        }
+    }
+
+    #[test]
+    fn match_features_into_reuses_buffer() {
+        let d: OrbDescriptor = [0xDEAD_BEEF; 8];
+        let q = make_features(&[(10, 10)], &[d]);
+        let t = make_features(&[(11, 11)], &[d]);
+        let matcher = BfMatcher::new();
+
+        let mut buf: Vec<crate::types::FeatureMatch> = Vec::with_capacity(8);
+        // First call.
+        matcher.match_features_into(&q, &t, None, &mut buf);
+        assert_eq!(buf.len(), 1);
+        // Clear and reuse — capacity must remain unchanged (no realloc).
+        let cap_before = buf.capacity();
+        buf.clear();
+        matcher.match_features_into(&q, &t, None, &mut buf);
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf.capacity(), cap_before, "buffer should not reallocate");
+    }
+
+    #[test]
+    fn trait_dispatch_produces_same_result_as_inherent() {
+        use crate::features::DescriptorMatcher;
+        let d: OrbDescriptor = [0x5A5A_5A5A; 8];
+        let q = make_features(&[(10, 10)], &[d]);
+        let t = make_features(&[(10, 10)], &[d]);
+        let matcher = BfMatcher::new();
+
+        // Call through trait object-style (static dispatch via generic).
+        fn run<M: DescriptorMatcher<Features = OrbFeatures>>(
+            m: &M,
+            q: &OrbFeatures,
+            t: &OrbFeatures,
+        ) -> Vec<crate::types::FeatureMatch> {
+            m.match_features(q, t, None)
+        }
+
+        let via_trait = run(&matcher, &q, &t);
+        let via_inherent = matcher.match_features(&q, &t, None);
+        assert_eq!(via_trait.len(), via_inherent.len());
     }
 }
