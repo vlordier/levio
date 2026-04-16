@@ -124,9 +124,7 @@ fn epnp_solve(
 
     // ── Step 4: Null space of MᵀM ────────────────────────────────────────────
 
-    let mt = m.t();
-    let mtm = mt.matmul(&m)?;
-    let mut mtm_data = mtm.as_raw_slice().to_vec();
+    let mut mtm_data = m.ata_data(); // AᵀA in one pass, no transpose allocation
     let mut v12 = vec![0.0_f32; 144];
     let mut d12 = vec![0.0_f32; 12];
     let _ = svd::jacobi_eigen(&mut mtm_data, &mut v12, &mut d12, 12, 200, 1e-10);
@@ -390,22 +388,7 @@ pub fn ransac_epnp_from_matches(
     ransac_epnp(&w3d, &i2d, k, config::EPNP_ITERS, 42)
 }
 
-// ── Minimal PRNG ──────────────────────────────────────────────────────────────
-
-struct SimpleRng(u32);
-
-impl SimpleRng {
-    const fn new(seed: u32) -> Self {
-        Self(if seed == 0 { 1 } else { seed })
-    }
-
-    fn next_usize(&mut self) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        self.0 as usize
-    }
-}
+use super::SimpleRng;
 
 fn sample_k(rng: &mut SimpleRng, n: usize, k: usize) -> Vec<usize> {
     let mut pool: Vec<usize> = (0..n).collect();

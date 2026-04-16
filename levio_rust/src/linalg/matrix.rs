@@ -103,7 +103,12 @@ impl Matrix {
 
     // ── Views & Copies ────────────────────────────────────────────────────────
 
-    /// Returns a zero-copy transposed view (flips the `transposed` flag).
+    /// Returns a logically transposed view of this matrix.
+    ///
+    /// The data buffer is cloned; only the `transposed` flag is flipped so
+    /// element access through [`get_raw`](Self::get_raw) is remapped without
+    /// permuting elements.  Use [`to_contiguous`](Self::to_contiguous) to
+    /// materialise the result into a fresh row-major layout.
     #[must_use]
     pub fn t(&self) -> Self {
         Self {
@@ -188,6 +193,10 @@ impl Matrix {
 
     /// Computes the matrix product `self × rhs`.
     ///
+    /// Uses an i-k-j loop order with direct buffer access when both matrices
+    /// are in contiguous row-major layout (the common case).  Falls back to the
+    /// general `get_raw` path when either matrix carries a transpose flag.
+    ///
     /// # Errors
     ///
     /// Returns [`LevioError::DimensionMismatch`] if `self.ncols() != rhs.nrows()`.
@@ -202,16 +211,71 @@ impl Matrix {
         let k = self.ncols();
         let n = rhs.ncols();
         let mut out = Self::zeros(m, n);
-        for i in 0..m {
-            for j in 0..n {
-                let mut sum = 0.0_f32;
+
+        if !self.transposed && !rhs.transposed {
+            // Fast path: contiguous row-major × contiguous row-major.
+            // i-k-j order keeps all three inner accesses stride-1 for the compiler.
+            let a = &self.data;
+            let b = &rhs.data;
+            let c = &mut out.data;
+            for i in 0..m {
                 for l in 0..k {
-                    sum += self.get_raw(i, l) * rhs.get_raw(l, j);
+                    let a_il = a[i * k + l];
+                    for j in 0..n {
+                        c[i * n + j] += a_il * b[l * n + j];
+                    }
                 }
-                out.set_raw(i, j, sum);
+            }
+        } else {
+            for i in 0..m {
+                for j in 0..n {
+                    let mut sum = 0.0_f32;
+                    for l in 0..k {
+                        sum += self.get_raw(i, l) * rhs.get_raw(l, j);
+                    }
+                    out.set_raw(i, j, sum);
+                }
             }
         }
         Ok(out)
+    }
+
+    /// Computes `Aᵀ A` directly, exploiting the symmetry of the result.
+    ///
+    /// Equivalent to `self.t().matmul(self)` but:
+    /// - avoids allocating a transposed copy of `self`
+    /// - only computes the upper triangle then mirrors it (~half the work)
+    #[must_use]
+    pub fn ata(&self) -> Self {
+        let m = self.nrows();
+        let n = self.ncols();
+        let mut data = vec![0.0_f32; n * n];
+        for i in 0..n {
+            for j in i..n {
+                let s: f32 = (0..m).map(|k| self.get_raw(k, i) * self.get_raw(k, j)).sum();
+                data[i * n + j] = s;
+                data[j * n + i] = s;
+            }
+        }
+        Self { phys_rows: n, phys_cols: n, transposed: false, data }
+    }
+
+    /// Like [`ata`](Self::ata) but returns the underlying `Vec<f32>` directly.
+    ///
+    /// Used by callers (Jacobi SVD, EPnP) that need a mutable flat buffer to
+    /// pass to in-place linear algebra routines, saving one extra clone.
+    pub(crate) fn ata_data(&self) -> Vec<f32> {
+        let m = self.nrows();
+        let n = self.ncols();
+        let mut data = vec![0.0_f32; n * n];
+        for i in 0..n {
+            for j in i..n {
+                let s: f32 = (0..m).map(|k| self.get_raw(k, i) * self.get_raw(k, j)).sum();
+                data[i * n + j] = s;
+                data[j * n + i] = s;
+            }
+        }
+        data
     }
 
     /// Multiplies `self` (m×n) by column vector `b` (n), returning an m-vector.

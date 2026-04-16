@@ -71,11 +71,13 @@ pub fn estimate_essential_ransac(
             Err(_) => continue,
         };
 
-        // Score hypothesis.
+        // Score hypothesis: extract E to a flat array once so the per-match
+        // evaluation avoids 18 individual get_raw calls.
+        let e_arr = mat3_to_arr(&e);
         let mask: Vec<bool> = pts1
             .iter()
             .zip(pts2.iter())
-            .map(|(p1, p2)| sampson_distance_sq(&e, p1, p2) < threshold_sq)
+            .map(|(p1, p2)| sampson_distance_sq(&e_arr, p1, p2) < threshold_sq)
             .collect();
         let inliers = mask.iter().filter(|&&b| b).count();
 
@@ -118,10 +120,10 @@ fn eight_point(
     }
     let a = Matrix::from_slice(8, 9, &a_data)?;
 
-    // Null space of A = last column of V in thin SVD.
-    // Use A^T A (9×9) path since m < n here.
-    let at = a.t();
-    let ata = at.matmul(&a)?;
+    // Null space of A: use AᵀA (9×9) since A is 8×9 (m < n, thin SVD unsupported).
+    // Eigenvectors of AᵀA are the right singular vectors of A; the smallest
+    // eigenvalue gives the null vector we need.
+    let ata = a.ata();
     let (_, _, v) = svd::svd(&ata)?;
 
     // f = last column of V (smallest singular value).
@@ -202,29 +204,32 @@ fn count_positive_depth(
         .zip(pts2.iter())
         .zip(mask.iter())
         .filter(|&(_, &inlier)| inlier)
-        .filter(|&((&p1, &p2), _)| {
-            // Simple cheirality check: triangulated point should have z > 0
-            // in both cameras. We use a single-ray approximation here.
-            let d1_z = r[6] * p1.x + r[7] * p1.y + r[8] + t[2];
-            let d2_z = p2.x * 0.0 + p2.y * 0.0 + 1.0_f32; // second camera at origin
-            d1_z > 0.0 && d2_z > 0.0
+        .filter(|&((&p1, _p2), _)| {
+            // Cheirality: z-component of the point in the first camera frame.
+            // The second camera is at the world origin so its z is always 1 > 0.
+            r[6] * p1.x + r[7] * p1.y + r[8] + t[2] > 0.0
         })
         .count()
 }
 
 // ── Sampson distance ──────────────────────────────────────────────────────────
 
-fn sampson_distance_sq(e: &Matrix, p1: &Point2Df, p2: &Point2Df) -> f32 {
-    // Sampson distance: (p2ᵀ E p1)² / (||E p1||² + ||Eᵀ p2||²)
+/// Sampson distance: `(p2ᵀ E p1)² / (‖E p1‖² + ‖Eᵀ p2‖²)`.
+///
+/// Takes E as a flat row-major `[f32; 9]` so the caller can extract it once
+/// for the whole batch rather than going through `Matrix::get_raw` per call.
+fn sampson_distance_sq(e: &[f32; 9], p1: &Point2Df, p2: &Point2Df) -> f32 {
+    // E p1 (column-vector form)
     let ep1 = [
-        e.get_raw(0, 0) * p1.x + e.get_raw(0, 1) * p1.y + e.get_raw(0, 2),
-        e.get_raw(1, 0) * p1.x + e.get_raw(1, 1) * p1.y + e.get_raw(1, 2),
-        e.get_raw(2, 0) * p1.x + e.get_raw(2, 1) * p1.y + e.get_raw(2, 2),
+        e[0] * p1.x + e[1] * p1.y + e[2],
+        e[3] * p1.x + e[4] * p1.y + e[5],
+        e[6] * p1.x + e[7] * p1.y + e[8],
     ];
+    // Eᵀ p2
     let etp2 = [
-        e.get_raw(0, 0) * p2.x + e.get_raw(1, 0) * p2.y + e.get_raw(2, 0),
-        e.get_raw(0, 1) * p2.x + e.get_raw(1, 1) * p2.y + e.get_raw(2, 1),
-        e.get_raw(0, 2) * p2.x + e.get_raw(1, 2) * p2.y + e.get_raw(2, 2),
+        e[0] * p2.x + e[3] * p2.y + e[6],
+        e[1] * p2.x + e[4] * p2.y + e[7],
+        e[2] * p2.x + e[5] * p2.y + e[8],
     ];
     let numerator = p2.x * ep1[0] + p2.y * ep1[1] + ep1[2];
     let denom = ep1[0] * ep1[0] + ep1[1] * ep1[1] + etp2[0] * etp2[0] + etp2[1] * etp2[1];
@@ -250,7 +255,11 @@ pub fn rt_to_pose(r: &[f32; 9], t: &[f32; 3]) -> Pose {
 // ── Small helpers ─────────────────────────────────────────────────────────────
 
 fn mat3_to_arr(m: &Matrix) -> [f32; 9] {
-    core::array::from_fn(|i| m.get_raw(i / 3, i % 3))
+    [
+        m.get_raw(0, 0), m.get_raw(0, 1), m.get_raw(0, 2),
+        m.get_raw(1, 0), m.get_raw(1, 1), m.get_raw(1, 2),
+        m.get_raw(2, 0), m.get_raw(2, 1), m.get_raw(2, 2),
+    ]
 }
 
 fn det3(m: &[f32; 9]) -> f32 {
@@ -269,22 +278,7 @@ fn sample_8(rng: &mut SimpleRng, n: usize) -> [usize; 8] {
     out
 }
 
-// ── Minimal PRNG (Xorshift32) ─────────────────────────────────────────────────
-
-struct SimpleRng(u32);
-
-impl SimpleRng {
-    const fn new(seed: u32) -> Self {
-        Self(if seed == 0 { 1 } else { seed })
-    }
-
-    fn next_usize(&mut self) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        self.0 as usize
-    }
-}
+use super::SimpleRng;
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
@@ -308,15 +302,12 @@ mod tests {
         // With E = skew(t) R and a perfectly matched pair, Sampson ≈ 0.
         // Use a pure translation (E = [[0,-t_z,t_y],[t_z,0,-t_x],[-t_y,t_x,0]])
         // with t = (1,0,0): E = [[0,0,0],[0,0,-1],[0,1,0]]
-        let e_data = [0.0_f32, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0];
-        let e = Matrix::from_slice(3, 3, &e_data).unwrap();
-        // A point on the epipolar line: p2ᵀ E p1 = 0
-        // p1 = (1,0), p2 = (0,1) → p2ᵀ E p1 = [0,1,1] · [0,0,0, 0,0,-1, 0,1,0] · [1,0,1]
-        // = ... let's use p1=(0,0), p2=(0,0): E·p1 = last column of E = [0,-1,0]
-        // p2ᵀ E p1 = 0*0 + 0*(-1) + 1*0 = 0
+        // E = [[0,0,0],[0,0,-1],[0,1,0]]  (pure x-translation)
+        let e_arr: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0];
+        // p1=(0,0), p2=(0,0): E·p1 = last column = [0,-1,0]; p2ᵀ·(E p1) = 0
         let p1 = Point2Df::new(0.0, 0.0);
         let p2 = Point2Df::new(0.0, 0.0);
-        let d = sampson_distance_sq(&e, &p1, &p2);
+        let d = sampson_distance_sq(&e_arr, &p1, &p2);
         assert!(d < 1e-6, "Sampson distance should be ~0 for a consistent pair, got {d}");
     }
 }

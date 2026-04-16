@@ -138,9 +138,7 @@ pub fn svd(a: &Matrix) -> Result<(Matrix, Vec<f32>, Matrix), LevioError> {
     }
 
     // B = Aᵀ A  (n × n symmetric, PSD)
-    let at = a.t();
-    let b = at.matmul(a)?;
-    let mut b_data = b.as_raw_slice().to_vec();
+    let mut b_data = a.ata_data();
 
     let mut v_data = vec![0.0_f32; n * n];
     let mut d = vec![0.0_f32; n];
